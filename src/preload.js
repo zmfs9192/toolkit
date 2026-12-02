@@ -12,6 +12,8 @@ contextBridge.exposeInMainWorld('toolkit', {
   checkForUpdates: () => ipcRenderer.invoke('toolkit:check-for-updates'),
   downloadUpdate: () => ipcRenderer.invoke('toolkit:download-update'),
   quitAndInstall: () => ipcRenderer.invoke('toolkit:quit-and-install'),
+  getUpdateInfo: () => ipcRenderer.invoke('toolkit:get-update-info'),
+  getUpdateConfig: () => ipcRenderer.invoke('toolkit:update-config'),
   llmCall: (args) => ipcRenderer.invoke('toolkit:llm-call', args),
   cancelLlm: (callId) => ipcRenderer.invoke('toolkit:llm-cancel', callId),
   probeEndpoint: (args) => ipcRenderer.invoke('toolkit:probe-endpoint', args),
@@ -37,4 +39,5 @@ contextBridge.exposeInMainWorld('toolkit', {
   onUpdateNotAvailable: (fn) => ipcRenderer.on('toolkit:update-not-available', () => fn()),
   onUpdateError: (fn) => ipcRenderer.on('toolkit:update-error', (_e, m) => fn(m)),
   onUpdateDownloaded: (fn) => ipcRenderer.on('toolkit:update-downloaded', () => fn()),
+  onUpdateProgress: (fn) => ipcRenderer.on('toolkit:update-progress', (_e, p) => fn(p)),
 });

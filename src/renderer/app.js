@@ -177,6 +177,7 @@ function seedState() {
       { v: '0.2.0', t: '2026-12-02', text: '按原型文字总结还原：12 种接入表单、群聊调度、熔断半开探测、监控、控制器、迭代、全局指令与记忆库。' },
       { v: '0.3.0', t: '2026-12-02', text: '按原型源码逐屏还原：窗口/侧栏/种子数据/各页结构与 CSS token 与原型一致。' },
       { v: '0.4.0', t: '2026-12-02', text: '控制器新增远程接管：本机接管服务（多 AI 令牌 + 逐次批准 + 审计），默认关闭；会话时长可选 15 分钟到 24 小时或直到手动断开（高风险，需二次确认），进行中可延长，到期前 5 分钟提示。' },
+      { v: '0.4.1', t: '2026-12-02', text: '修复远程接管名称框输入不了：控制器页 10 秒刷新不再在输入时整页重渲染，名称/应用框随打随存草稿；应用内更新改为直接读仓库 latest.yml，增量（差分）下载，只拉取变化的块；版本号规则：每次更新 +0.01。' },
     ],
     promptTemplates: [{ id: 'pt1', name: '周报模板', content: '请按“本周完成 / 下周计划 / 风险”三段生成周报。' }],
     imageRecords: [], videoRecords: [],
@@ -253,12 +254,14 @@ function ensureState(s) {
   s.remote = { ...d.remote, ...(s.remote || {}) };
   s.remote.clients = s.remote.clients || []; s.remote.sessions = s.remote.sessions || []; s.remote.pending = s.remote.pending || []; s.remote.audit = s.remote.audit || [];
   s.agentFilter = s.agentFilter || { q: '', status: 'all', method: 'all' };
+  // 应用内更新状态：上次检查时间、仓库最新版本、完整包大小（随工作区保存）。
+  s.updateInfo = s.updateInfo || { lastCheck: '', latest: '', fullSize: 0 };
   s.agents.forEach(a => { a.auth = a.auth || {}; if (a.memory === undefined) a.memory = true; if (a.search === undefined) a.search = true; a.tools = a.tools || []; a.caps = a.caps || []; if (a.budget === undefined) a.budget = 50; });
   s.groups.forEach(g => { if (g.schedMode === undefined) g.schedMode = '全员并发回复'; if (g.hostSummary === undefined) g.hostSummary = ''; });
   return s;
 }
 let S = ensureState(seedState());
-let appInfo = { version: '0.4.0', build: 'toolkit-0.4.0' };
+let appInfo = { version: '0.4.1', build: 'toolkit-0.4.1' };
 let remoteOnceToken = ''; // 创建 AI 接入时只显示一次的令牌明文，不存入 S，不参与持久化/导出。
 // 新增 AI 接入表单的草稿：#rmName / #rmApps 的值只在点“生成令牌”时才读，
 // 中途若有任何原因触发重渲染，草稿能把已输入的字恢复回来，不会丢字。
@@ -274,7 +277,7 @@ async function refreshSysStats() { try { if (window.toolkit && window.toolkit.sy
 let saveTimer = null;
 function persist() { clearTimeout(saveTimer); saveTimer = setTimeout(() => { if (window.toolkit) window.toolkit.saveState(S); }, 250); }
 function logEvent(text) { S.events.unshift({ t: new Date().toISOString(), text }); if (S.events.length > 120) S.events.length = 120; persist(); }
-function addChangelog(text) { const last = S.changelog[0]; if (last && last.text === text && last.v === '0.3.0') return; S.changelog.unshift({ v: '0.3.0', t: new Date().toISOString().slice(0, 10), text }); persist(); }
+function addChangelog(text) { const v = (typeof appInfo !== 'undefined' && appInfo.version) || '0.4.1'; const last = S.changelog[0]; if (last && last.text === text && last.v === v) return; S.changelog.unshift({ v, t: new Date().toISOString().slice(0, 10), text }); persist(); }
 function agentById(id) { return S.agents.find(a => a.id === id) || S.agentPool.find(a => a.id === id); }
 function groupById(id) { return S.groups.find(g => g.id === id); }
 function maskCred(v) { if (!v) return '未配置'; return v.length <= 8 ? '••••' : v.slice(0, 4) + '…' + v.slice(-4); }
@@ -355,18 +358,72 @@ document.getElementById('closeBtn').addEventListener('click', () => { if (window
 document.querySelectorAll('[data-size]').forEach(b => b.addEventListener('click', () => { S.settings.sizeMode = b.dataset.size; S.ui.sizeMode = b.dataset.size; applySizeMode(); persist();}));
 function applyTheme() { document.documentElement.dataset.theme = S.settings.theme; document.getElementById('themeBtn').textContent = S.settings.theme === 'dark'? '☀': '☾';}
 function applySizeMode() { document.documentElement.dataset.size = S.settings.sizeMode === '紧凑'? 'compact': S.settings.sizeMode === '宽屏'? 'wide': 'standard'; document.querySelectorAll('[data-size]').forEach(b => b.classList.toggle('active', b.dataset.size === S.settings.sizeMode));}
-async function checkUpdates() {
-const st = document.getElementById('updateStatus') || document.getElementById('updSt2');
-if (st) st.textContent = '正在检查…';
-try { const r = await window.toolkit.checkForUpdates(); if (r && r.error) { if (st) st.textContent = '检查失败：' + r.error; return;} if (st) st.textContent = '已是最新版本（或在下载前会提示）';}
-catch (e) { if (st) st.textContent = '检查失败：' + e.message;}
+// ---------- 应用内增量更新 ----------
+// 流程：点“检查更新”→ 主进程直接从 github.com/zmfs9192/toolkit 的 Release
+// 拉取 latest.yml（仓库里的真实数据：最新版本号 + 完整包大小），和本机版本
+// 比对；有新版本时 electron-updater 再下载——NSIS 包默认差分下载：先拉取
+// 新旧 .blockmap，只下载变化的块，进度里的 delta 就是本次实际传的字节数，
+// transferred/total 是完整包口径。下载完退出后安装。
+// 注意：本地没有旧安装包缓存时（刚用安装包全新装好），第一次更新只能下载
+// 完整包；经应用内更新下载过的安装包会留在缓存里，从下一次起才是增量。
+let upd = { status: 'idle', latest: '', fullSize: 0, delta: 0, transferred: 0, total: 0, percent: 0, downloaded: false };
+function fmtMB(b) { if (!b) return '—'; return (b / 1048576).toFixed(1) + ' MB'; }
+function setUpdateStatus(t) { upd.statusText = t; const st = document.getElementById('updateStatus') || document.getElementById('updSt2'); if (st) st.textContent = t; const st2 = document.getElementById('updSt3'); if (st2) st2.textContent = t; }
+function paintUpdateProgress() {
+  const bar = document.getElementById('updProg');
+  if (bar) bar.style.width = Math.min(100, Math.max(0, upd.percent || 0)) + '%';
+  const dl = document.getElementById('updDelta');
+  if (dl) dl.textContent = upd.total ? ('已下载 ' + fmtMB(upd.transferred) + ' / 完整包 ' + fmtMB(upd.total) + (upd.delta ? ' · 本次实际传输 ' + fmtMB(upd.delta) : '')) : '';
+  const btn = document.getElementById('updInstallBtn'); if (btn) btn.style.display = upd.downloaded ? '' : 'none';
+  const dlBtn = document.getElementById('updDlBtn'); if (dlBtn) dlBtn.disabled = !upd.latest || cmpVer(upd.latest, appInfo.version) <= 0 || upd.status === 'downloading';
 }
-function setUpdateStatus(t) { const st = document.getElementById('updateStatus') || document.getElementById('updSt2'); if (st) st.textContent = t; }
+function cmpVer(a, b) { const pa = String(a || '0').split('.').map(n => parseInt(n, 10) || 0); const pb = String(b || '0').split('.').map(n => parseInt(n, 10) || 0); for (let i = 0; i < 3; i++) { if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1; } return 0; }
+async function checkUpdates() {
+  if (!window.toolkit) { setUpdateStatus('本机更新服务不可用'); return; }
+  upd.status = 'checking'; setUpdateStatus('正在读仓库…');
+  try {
+    // 第一步：直接读仓库（latest.yml），不依赖 updater 的内部状态。
+    const info = await window.toolkit.getUpdateInfo();
+    if (info && info.ok) {
+      S.updateInfo = { lastCheck: new Date(info.checkedAt).toLocaleString(), latest: info.latest, fullSize: info.fullSize || 0 };
+      upd.latest = info.latest; upd.fullSize = info.fullSize || 0; persist();
+      const cmp = cmpVer(info.latest, appInfo.version);
+      if (cmp === 0) { upd.status = 'idle'; setUpdateStatus('已是最新版本（仓库最新 ' + info.latest + '）'); render(); return; }
+      // 本地比仓库还新：这是未发布的新版（刚 bump 还没打标签），不是“有更新”，
+      // 也不该再去调更新器——直接说明，别误报。
+      if (cmp < 0) { upd.status = 'idle'; setUpdateStatus('本地版本 ' + appInfo.version + ' 比仓库最新 ' + info.latest + ' 还新（未发布的新版）'); render(); return; }
+    } else {
+      setUpdateStatus('读仓库失败：' + (info && info.error ? info.error : '网络不可达') + '，仍尝试用更新器检查…');
+    }
+    const r = await window.toolkit.checkForUpdates();
+    if (r && r.error) { upd.status = 'idle'; setUpdateStatus('检查失败：' + r.error); render(); return; }
+    if (r && r.isUpdateAvailable) {
+      upd.latest = r.latestVersion || upd.latest; upd.fullSize = r.fullSize || upd.fullSize; upd.status = 'available';
+      setUpdateStatus('发现新版本 ' + upd.latest + '（完整包 ' + fmtMB(upd.fullSize) + '），正在拉取更新…');
+      render();
+    } else {
+      upd.status = 'idle'; setUpdateStatus('已是最新版本'); render();
+    }
+  } catch (e) { upd.status = 'idle'; setUpdateStatus('检查失败：' + e.message); }
+}
+async function pullUpdate() {
+  if (!window.toolkit || !upd.latest || cmpVer(upd.latest, appInfo.version) <= 0) return;
+  upd.status = 'downloading'; setUpdateStatus('正在拉取更新 ' + upd.latest + '（增量下载，只拉取变化的块）…');
+  const r = await window.toolkit.downloadUpdate();
+  if (r && !r.ok) { upd.status = 'idle'; setUpdateStatus('下载失败：' + (r.error || '未知错误')); render(); }
+}
 if (window.toolkit) {
-window.toolkit.onUpdateAvailable(v => { setUpdateStatus('发现新版本 ' + v + '，正在下载…'); window.toolkit.downloadUpdate();});
-window.toolkit.onUpdateNotAvailable(() => { setUpdateStatus('已是最新版本');});
-window.toolkit.onUpdateError(m => { setUpdateStatus('更新检查失败：' + m);});
-window.toolkit.onUpdateDownloaded(() => { setUpdateStatus('新版本已下载，退出后安装');});
+window.toolkit.onUpdateAvailable(v => { upd.latest = v || upd.latest; upd.status = 'available'; setUpdateStatus('发现新版本 ' + upd.latest + '，正在拉取更新…'); pullUpdate(); });
+window.toolkit.onUpdateNotAvailable(() => { upd.status = 'idle'; setUpdateStatus('已是最新版本'); });
+window.toolkit.onUpdateError(m => { upd.status = 'idle'; setUpdateStatus('更新检查失败：' + m); });
+window.toolkit.onUpdateDownloaded(() => { upd.downloaded = true; upd.status = 'downloaded'; setUpdateStatus('新版本已下载，退出后安装'); paintUpdateProgress(); });
+window.toolkit.onUpdateProgress(p => {
+  upd.total = p.total || upd.total; upd.delta = p.delta || 0; upd.transferred = p.transferred || 0; upd.percent = p.percent || 0;
+  upd.status = 'downloading';
+  const saved = upd.delta && upd.total && upd.delta < upd.total;
+  setUpdateStatus('拉取更新中 ' + Math.round(upd.percent) + '% · 已下载 ' + fmtMB(upd.transferred) + ' / 完整包 ' + fmtMB(upd.total) + (saved ? ' · 增量下载，本次只传变化的块' : ''));
+  paintUpdateProgress();
+});
 }
 
 // ---------- real transport ----------
@@ -1348,10 +1405,25 @@ function renderGeneric() {
       right.innerHTML = head('回收站') + `<div class="card"><b><span class="desc-name" data-desc="被删除的项目先进入回收站，可一键恢复。">回收站</span></b>${(S.trash || []).map((t, i) => `<div class="row"><b>${esc(t.name)}</b><span class="muted">${esc(t.kind)} · ${esc(new Date(t.t).toLocaleString())}</span><button class="mini-btn" data-restore="${i}">恢复</button></div>`).join('') || '<p class="muted">回收站为空</p>'}</div>`;
       right.querySelectorAll('[data-restore]').forEach(b => b.addEventListener('click', () => { const t = S.trash.splice(+b.dataset.restore, 1)[0]; if (t.kind === '智能体') S.agents.push(t.data); if (t.kind === '技能') S.skills.push(t.data); if (t.kind === '凭证') S.vault.push(t.data); if (t.kind === '代码文件') S.codeFiles.push(t.data); if (t.kind === '知识库文件') S.kbFiles.push(t.data); persist(); render(); }));
     } else {
-      right.innerHTML = head('关于') + `<div class="card"><b><span class="desc-name" data-desc="版本与更新来源。">关于</span></b><p>版本 ${esc(appInfo.version)}（构建 ${esc(appInfo.build)}）</p><p class="muted">更新来源：github.com/zmfs9192/toolkit Releases</p><button class="btn" id="updBtn2">检查更新</button> <span id="updSt2" class="muted"></span></div>
+      const ui = S.updateInfo || { lastCheck: '', latest: '', fullSize: 0 };
+      const hasNew = ui.latest && cmpVer(ui.latest, appInfo.version) > 0;
+      const newerLocal = ui.latest && cmpVer(ui.latest, appInfo.version) < 0;
+      right.innerHTML = head('关于') + `<div class="card"><b><span class="desc-name" data-desc="版本与更新来源。">关于</span></b>
+      <p>当前版本 ${esc(appInfo.version)}（构建 ${esc(appInfo.build)}）</p>
+      <p>仓库最新版本：${ui.latest ? esc(ui.latest) + (hasNew ? '（有新版本）' : newerLocal ? '（本地更新，未发布）' : '（已是最新）') : '未检查'}</p>
+      <p class="muted">上次检查：${esc(ui.lastCheck || '未检查')}</p>
+      <p class="muted">更新来源：github.com/zmfs9192/toolkit Releases（直接读仓库的 latest.yml 拉取更新信息）。版本号规则：每次更新 +0.01（即补丁位 +1，如 0.4.0 → 0.4.1）。</p>
+      <p class="muted">更新方式：增量更新已开启（差分下载）。应用只拉取变化的块，完整包 ${fmtMB(ui.fullSize || 91816450)}，实际传输以进度为准；刚用安装包全新装好时本地还没有旧安装包缓存，第一次更新会下载完整包，从下一次起才只拉取变化部分。</p>
+      <div style="height:8px;background:var(--panel2);border-radius:4px;overflow:hidden;margin:6px 0"><div id="updProg" style="height:100%;width:${Math.min(100, upd.percent || 0)}%;background:var(--accent)"></div></div>
+      <div class="muted" id="updDelta">${upd.total ? ('已下载 ' + fmtMB(upd.transferred) + ' / 完整包 ' + fmtMB(upd.total)) : ''}</div>
+      <p><button class="btn" id="updBtn2">检查更新</button> <button class="btn primary" id="updDlBtn" ${hasNew ? '' : 'disabled'}>拉取更新</button> <button class="btn" id="updInstallBtn" style="display:${upd.downloaded ? '' : 'none'}">退出后安装</button></p>
+      <span id="updSt2" class="muted">${esc(upd.statusText || '')}</span> <span id="updSt3" class="muted"></span></div>
       <button class="btn" id="fbBtn2">提交反馈</button>`;
       right.querySelector('#updBtn2').addEventListener('click', () => { checkUpdates(); });
+      right.querySelector('#updDlBtn').addEventListener('click', () => { pullUpdate(); });
+      right.querySelector('#updInstallBtn').addEventListener('click', () => { if (window.toolkit) window.toolkit.quitAndInstall(); });
       right.querySelector('#fbBtn2').addEventListener('click', () => openFeedback());
+      paintUpdateProgress();
     }
     right.querySelectorAll('[data-set-back]').forEach(b => b.addEventListener('click', () => { S.ui.settingsTab = null; persist(); render(); }));
 

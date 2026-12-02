@@ -43,10 +43,13 @@
   （`%APPDATA%\toolkit\toolkit-state.json`），带构建标记；构建标记不符的旧
   存档在打开时整份丢弃，不会恢复旧内容。导出工作区 JSON 时自动剥离
   API 密钥、令牌与密码本明文。
-- **更新**：应用内“检查更新”从本仓库（`zmfs9192/toolkit`）的 GitHub
-  Releases 拉取新版本；设置页也显示当前版本。以后发布新版本时，打
-  `vX.Y.Z` 标签并推送，CI 会自动构建 Windows 安装包并发布 Release，
-  客户端即可检查到更新。
+- **更新**：应用内“检查更新”（设置 → 关于）直接读本仓库
+  （`zmfs9192/toolkit`）的 GitHub Releases 拉取新版本：先拉取
+  `latest.yml` 比对版本，有新版本再下载。下载默认是**增量（差分）**的，
+  只拉取变化的块；刚用安装包全新装好时本地无旧安装包缓存，第一次更新
+  会下载完整包，从下一次起才是增量。版本号规则：每次更新 +0.01
+  （补丁位 +1，如 0.4.0 → 0.4.1），用 `npm run bump -- "更新说明"`
+  一次改齐。详见 `UPDATES.md`。
 - **远程接管（控制器 > 远程接管）**：让 AI（Muse 或别的 AI）通过 toolkit
   操作这台 Windows 电脑：看屏幕、鼠标键盘、执行命令、读写文件、打开应用。
   总开关默认关闭；每个 AI 各有一枚令牌（只显示一次，只存哈希），每次会话
@@ -66,7 +69,7 @@ npm ci
 npm run build:win
 ```
 
-构建产物在 `dist/`：`toolkit Setup 0.4.0.exe`（NSIS 安装包）。
+构建产物在 `dist/`：`toolkit Setup 0.4.1.exe`（NSIS 安装包）。
 开发运行：`npm start`。
 
 ## 在 Windows 上安装
@@ -83,8 +86,8 @@ npm run build:win
 ## 发布新版本（维护者）
 
 ```powershell
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.4.1
+git push origin v0.4.1
 ```
 
 GitHub Actions（`.github/workflows/build-windows.yml`）会在 Windows runner

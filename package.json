@@ -36,7 +36,8 @@
     }
   },
   "dependencies": {
-    "electron-updater": "^6.3.0"
+    "electron-updater": "^6.3.0",
+    "undici": "^6.29.1"
   },
   "description": "智能体群聊工作台 — Windows 桌面版 (Electron)",
   "devDependencies": {
@@ -48,6 +49,7 @@
   "name": "toolkit",
   "private": true,
   "scripts": {
+    "bump": "node scripts/bump-version.js",
     "build": "npm run build:win",
     "build:win": "electron-builder --win --x64",
     "dev": "electron .",
@@ -55,5 +57,5 @@
     "pack": "electron-builder --win --x64 --dir",
     "start": "electron ."
   },
-  "version": "0.4.0"
+  "version": "0.4.1"
 }

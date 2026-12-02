@@ -77,6 +77,7 @@ button{font:inherit}
 .btn{background:var(--panel2);border:1px solid var(--line);color:var(--text);padding:6px 12px;border-radius:8px;cursor:pointer;width:auto;max-width:100%;flex:0 0 auto}
 .btn.primary{background:var(--accent2);border-color:var(--accent2);color:#fff}
 .btn.danger{border-color:var(--danger);color:var(--danger)}
+.btn:disabled,.mini-btn:disabled{opacity:.45;cursor:not-allowed}
 .mini-btn{background:none;border:1px solid var(--line);color:var(--text);padding:3px 8px;border-radius:6px;cursor:pointer;width:auto;flex:0 0 auto}
 .mini-btn.active,.btn.active{background:var(--brand-subtle);border-color:var(--accent);color:var(--brand-text)}
 input,select,textarea{background:#101116;border:1px solid var(--line);color:var(--text);border-radius:10px;padding:7px 10px;font:inherit;width:fit-content;min-width:10em;max-width:min(100%,26em);height:2.55em;flex:0 1 auto}

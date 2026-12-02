@@ -8,7 +8,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 
-const APP_BUILD = 'toolkit-0.4.0';
+const APP_BUILD = 'toolkit-0.4.1';
 const STATE_FILE = 'toolkit-state.json';
 
 function userDataDir() { return app.getPath('userData'); }
@@ -62,17 +62,43 @@ app.whenReady().then(async () => {
   createWindow();
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
   // electron-updater is loaded lazily so `electron .` still works before install.
+  // ---- 增量更新（差分下载）----
+  // electron-updater 对 NSIS 安装包默认就是差分下载：它先拉取新旧两个版本的
+  // .blockmap（随每个 Release 一起发布），只下载变化的块（block），再用本地
+  // 旧安装包里没变的块拼出新安装包；失败时自动回落到完整下载。
+  // 关键前提：差分需要本机缓存里有旧版安装包。electron-updater 会把每次经
+  // 它下载的安装包留在缓存里，所以从第二次更新起就是增量；但刚用安装包全新
+  // 装好的那台机器，本地还没有旧安装包缓存，第一次更新只能下载完整包
+  // （87.6 MB），从下一次起才只拉取变化部分——这点在设置页如实说明，不谎称
+  // 每次都是增量。disableDifferentialDownload 显式设为 false，把“增量开启”
+  // 写死，防止未来默认值变化。
   try {
     const { autoUpdater } = require('electron-updater');
     autoUpdater.autoDownload = false;
     autoUpdater.autoInstallOnAppQuit = true;
+    autoUpdater.disableDifferentialDownload = false;
     autoUpdater.on('update-available', (info) => win?.webContents.send('toolkit:update-available', info && info.version ? String(info.version) : ''));
     autoUpdater.on('update-not-available', () => win?.webContents.send('toolkit:update-not-available'));
     autoUpdater.on('error', (err) => win?.webContents.send('toolkit:update-error', String(err && err.message ? err.message : err)));
     autoUpdater.on('update-downloaded', () => win?.webContents.send('toolkit:update-downloaded'));
-    ipcMain.handle('toolkit:check-for-updates', async () => { try { return await autoUpdater.checkForUpdates(); } catch (e) { return { error: String(e && e.message ? e.message : e) }; } });
+    // download-progress: total = 完整包大小；delta = 本次实际传输的字节数
+    // （差分下载时 delta < total，省下的就是没变的块）；transferred = 已传。
+    autoUpdater.on('download-progress', (p) => win?.webContents.send('toolkit:update-progress', { total: p.total || 0, delta: p.delta || 0, transferred: p.transferred || 0, percent: p.percent || 0, bytesPerSecond: p.bytesPerSecond || 0 }));
+    ipcMain.handle('toolkit:check-for-updates', async () => {
+      try {
+        const r = await autoUpdater.checkForUpdates();
+        // 开发运行（未安装）时更新器未激活，checkForUpdates 返回 null——
+        // 这不是“已是最新”，要如实报错，别让界面误报。
+        if (!r) return { ok: false, error: '更新器未激活（开发运行，未安装）' };
+        const info = r && (r.updateInfo || r.versionInfo);
+        const file = info && info.files && info.files.find(f => /\.exe$/i.test(f.url || ''));
+        return { ok: true, isUpdateAvailable: !!(r && r.isUpdateAvailable), latestVersion: info ? String(info.version) : '', fullSize: file ? (file.size || 0) : 0 };
+      } catch (e) { return { ok: false, error: String(e && e.message ? e.message : e) }; }
+    });
     ipcMain.handle('toolkit:download-update', async () => { try { await autoUpdater.downloadUpdate(); return { ok: true }; } catch (e) { return { ok: false, error: String(e && e.message ? e.message : e) }; } });
     ipcMain.handle('toolkit:quit-and-install', () => { autoUpdater.quitAndInstall(); return { ok: true }; });
+    ipcMain.handle('toolkit:update-config', () => ({ ok: true, provider: 'github', owner: 'zmfs9192', repo: 'toolkit', currentVersion: app.getVersion(), differentialEnabled: !autoUpdater.disableDifferentialDownload }));
+    ipcMain.handle('toolkit:get-update-info', () => getRepoUpdateInfo());
   } catch (e) { /* updater unavailable in dev / before install — UI still works */ }
 });
 
@@ -171,17 +197,65 @@ const liveCalls = new Map();
 ipcMain.handle('toolkit:llm-cancel', (_e, callId) => { const c = liveCalls.get(callId); if (c) { try { c.abort(); } catch {} liveCalls.delete(callId); return { ok: true }; } return { ok: false }; });
 
 // ---- Generic real HTTP for GitHub / IP check / monitor watches / sniff ----
+// 代理感知：Electron 35 自带的 Node 22 的全局 fetch 不认 NODE_USE_ENV_PROXY，
+// 在需要代理的网络下会直接失败；undici 的 ProxyAgent 会读 HTTPS_PROXY 等
+// 环境变量。无代理环境时仍走全局 fetch。更新检查、GitHub 探活等都走这里。
+let _proxyAgent = null;
+function proxyAwareFetch(url, opts) {
+  const proxy = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy;
+  if (!proxy) return fetch(url, opts);
+  try {
+    if (!_proxyAgent) { const { ProxyAgent } = require('undici'); _proxyAgent = new ProxyAgent(proxy); }
+    const { fetch: ufetch } = require('undici');
+    return ufetch(url, { ...(opts || {}), dispatcher: _proxyAgent });
+  } catch { return fetch(url, opts); }
+}
 // No faked results: returns the real status / body / error.
 async function httpFetch(url, { method, headers, body, timeoutMs } = {}) {
   const started = Date.now();
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), Math.max(1000, timeoutMs || 15000));
   try {
-    const res = await fetch(url, { method: method || 'GET', signal: ctrl.signal, headers: { 'User-Agent': 'toolkit/0.4.0', ...(headers || {}) }, body });
+    const res = await proxyAwareFetch(url, { method: method || 'GET', signal: ctrl.signal, headers: { 'User-Agent': 'toolkit/0.4.1', ...(headers || {}) }, body });
     const text = await res.text().catch(() => '');
     return { ok: res.ok, status: res.status, text: text.slice(0, 200000), latencyMs: Date.now() - started };
   } catch (e) { return { ok: false, status: 0, error: String(e && e.name === 'AbortError' ? '请求超时' : (e && e.message ? e.message : e)), latencyMs: Date.now() - started }; }
   finally { clearTimeout(timer); }
+}
+// ---- 直接读仓库拉取更新信息 ----
+// 不经过 electron-updater 的内部状态，直接从 github.com/zmfs9192/toolkit
+// 的 Release 拉取 latest.yml（electron-builder 每次发布都会生成，里面有
+// 最新版本号和完整包大小），再和本机版本比对。latest.yml 拉不到时退回
+// GitHub API 的 latest release。返回的都是仓库里的真实数据，不伪造。
+function parseLatestYml(text) {
+  if (!text) return null;
+  const ver = (text.match(/^version:\s*(.+)$/m) || [])[1];
+  if (!ver) return null;
+  const files = [];
+  const fileRe = /-\s*url:\s*(.+)\n(?:\s+sha512:\s*(.+)\n)?\s+size:\s*(\d+)/g;
+  let m; while ((m = fileRe.exec(text))) files.push({ url: m[1].trim(), size: parseInt(m[3], 10) });
+  const exe = files.find(f => /\.exe$/i.test(f.url)) || files[0];
+  return { version: ver.trim(), fullSize: exe ? exe.size : 0, files: files.map(f => ({ url: f.url, size: f.size })) };
+}
+async function getRepoUpdateInfo() {
+  const checkedAt = new Date().toISOString();
+  const current = app.getVersion();
+  try {
+    const r = await httpFetch('https://github.com/zmfs9192/toolkit/releases/latest/download/latest.yml', { timeoutMs: 15000 });
+    if (r.ok && r.text) {
+      const p = parseLatestYml(r.text);
+      if (p) return { ok: true, source: 'latest.yml', current, latest: p.version, fullSize: p.fullSize, files: p.files, checkedAt };
+    }
+  } catch {}
+  try {
+    const r = await httpFetch('https://api.github.com/repos/zmfs9192/toolkit/releases/latest', { headers: { Accept: 'application/vnd.github+json' }, timeoutMs: 15000 });
+    if (r.ok && r.text) {
+      const j = JSON.parse(r.text);
+      const exe = (j.assets || []).find(a => /\.exe$/i.test(a.name || '')) || (j.assets || [])[0];
+      if (j.tag_name) return { ok: true, source: 'github-api', current, latest: String(j.tag_name).replace(/^v/, ''), fullSize: exe ? exe.size : 0, files: (j.assets || []).map(a => ({ url: a.name, size: a.size })), checkedAt };
+    }
+  } catch {}
+  return { ok: false, error: '无法从 github.com/zmfs9192/toolkit 读取最新版本', current, checkedAt };
 }
 ipcMain.handle('toolkit:http-get', (_e, url) => httpFetch(url));
 ipcMain.handle('toolkit:http-request', (_e, args) => httpFetch(args.url, { method: args.method, headers: args.headers }));
