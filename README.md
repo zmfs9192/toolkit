@@ -1,6 +1,7 @@
 # toolkit — 智能体群聊工作台（Windows 桌面版）
 
-`toolkit` 是智能体群聊工作台的 Windows 桌面应用（Electron）。它只包含工作台
+`toolkit` 是智能体群聊工作台的 Windows 桌面应用（0.5.0 起用 Tauri 2 + Rust
+内核，之前是 Electron；界面与功能 1:1 不变）。它只包含工作台
 本身的界面与功能，不含桌面壁纸、桌面图标、“保存 HTML 到本地”等预览用的东西。
 
 ## 功能
@@ -45,11 +46,14 @@
   API 密钥、令牌与密码本明文。
 - **更新**：应用内“检查更新”（设置 → 关于）直接读本仓库
   （`zmfs9192/toolkit`）的 GitHub Releases 拉取新版本：先拉取
-  `latest.yml` 比对版本，有新版本再下载。下载默认是**增量（差分）**的，
-  只拉取变化的块；刚用安装包全新装好时本地无旧安装包缓存，第一次更新
-  会下载完整包，从下一次起才是增量。版本号规则：每次更新 +0.01
-  （补丁位 +1，如 0.4.0 → 0.4.1），用 `npm run bump -- "更新说明"`
-  一次改齐。详见 `UPDATES.md`。
+  `latest.yml`（没有则退回 GitHub API 的 latest release）比对版本，有新版本
+  再下载。**便携版每次都是完整下载**——Tauri 没有 Electron 那种
+  `.blockmap` 差分下载；但 Tauri 包体比 Electron 的 87 MB 小得多。
+  版本号规则：每次更新 +0.01
+  （补丁位 +1，如 0.4.0 → 0.4.1），内核变更时升次版本（0.4.2 → 0.5.0），
+  用 `npm run bump -- "更新说明"` 一次改齐。详见 `UPDATES.md`。
+  注意：0.5.0 的构建标记与 0.4.x 不同，首次打开会按旧存档失效规则整份
+  丢弃 0.4.x 的存档、从种子状态开始；升级前请先在设置里导出工作区 JSON 备份。
 - **远程接管（控制器 > 远程接管）**：让 AI（Muse 或别的 AI）通过 toolkit
   操作这台 Windows 电脑：看屏幕、鼠标键盘、执行命令、读写文件、打开应用。
   总开关默认关闭；每个 AI 各有一枚令牌（只显示一次，只存哈希），每次会话
@@ -60,23 +64,29 @@
 
 ## 在 Windows 上构建
 
-需要 Node.js 20+（建议 20 LTS）。
+需要 Node.js 20+（建议 20 LTS）与 Rust stable（`rustup` 安装）。
 
 ```powershell
 git clone https://github.com/zmfs9192/toolkit.git
 cd toolkit
-npm ci
-npm run build:win
+git checkout tauri
+npx --yes @tauri-apps/cli@2 build
 ```
 
-构建产物在 `dist/`：`toolkit Setup 0.4.2.exe`（NSIS 安装包）。
-开发运行：`npm start`。
+构建产物：`src-tauri/target/release/bundle/nsis/` 下是 NSIS 安装包；
+便携版就是 Rust release 产物本身（Tauri 2 没有独立的 portable 打包
+目标）：`src-tauri/target/release/toolkit.exe`，发布时改名为
+`toolkit_0.5.0_x64_portable.exe`（单文件，免安装，直接运行；
+Windows 10/11 自带 WebView2 运行时，无需另装）。开发运行：`npm start`（`tauri dev`）。
+Rust 单元测试：`npm run test:rust`。
+应用图标是构建时生成的（`scripts/generate-icons.py`，需 Pillow），
+不在仓库里；本地构建前先跑一次该脚本（CI 会自动跑）。
 
-## 在 Windows 上安装
+## 在 Windows 上使用（便携版）
 
 1. 到 [Releases](https://github.com/zmfs9192/toolkit/releases) 下载最新
-   `toolkit Setup <版本>.exe`。
-2. 双击安装（可选择安装目录与桌面快捷方式）。
+   便携版 `toolkit_<版本>_x64_portable.exe`（免安装，单文件）。
+2. 双击直接运行（数据保存在 `%APPDATA%\toolkit\`，与旧版位置相同）。
 3. 首次打开即可使用；API 密钥等凭据在“智能体管理 → 编辑智能体”中填写，
    只保存在本机，不上传。
 
@@ -86,16 +96,19 @@ npm run build:win
 ## 发布新版本（维护者）
 
 ```powershell
-git tag v0.4.1
-git push origin v0.4.1
+git tag v0.5.0
+git push origin v0.5.0
 ```
 
 GitHub Actions（`.github/workflows/build-windows.yml`）会在 Windows runner
-上构建安装包并发布到同一仓库的 Release；也可从 Actions 页手动触发
+上构建便携版 + 安装包并发布到同一仓库的 Release；也可从 Actions 页手动触发
 （workflow_dispatch，仅构建产物，不发布 Release）。
 
 ## 技术栈
 
-Electron + electron-builder（NSIS，x64）+ electron-updater（GitHub Releases）。
-主进程负责窗口、本地持久化与真实上游请求（Node `fetch`，流式读取、
-首字时间实测）；渲染进程为工作台界面，无桌面壁纸/图标等预览装饰。
+Tauri 2 + Rust（`src-tauri/`，替代了 Electron 主进程 `src/main.js` /
+`src/remote.js` / `src/pioneer.js`；旧的 Electron 文件仍保留在仓库里，
+供对照，未被 Tauri 构建使用）。主进程负责窗口、本地持久化与真实上游
+请求（reqwest 流式读取、首字时间实测）；渲染进程为工作台界面
+（`src/renderer/`，HTML/CSS/JS 原样复用，只把 Electron IPC 桥换成了
+`tauri-bridge.js`），无桌面壁纸/图标等预览装饰。
