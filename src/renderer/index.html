@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>toolkit — 智能体群聊工作台</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="brand">toolkit<span>智能体群聊工作台</span></div>
+    <div class="side-group">对话与智能体</div>
+    <button class="side-item active" data-nav="agents">智能体</button>
+    <button class="side-item" data-nav="groups">群聊</button>
+    <div class="side-group">开发与网络</div>
+    <button class="side-item" data-nav="code">代码</button>
+    <button class="side-item" data-nav="github">GitHub</button>
+    <button class="side-item" data-nav="browser">浏览器</button>
+    <div class="side-group">系统控制与迭代</div>
+    <button class="side-item" data-nav="controller">控制器</button>
+    <button class="side-item" data-nav="iterate">迭代</button>
+    <button class="side-item" data-nav="monitor">监控</button>
+    <button class="side-item" data-nav="sniff">数据嗅探</button>
+    <button class="side-item" data-nav="vault">密码本</button>
+    <button class="side-item" data-nav="ledger">记账本</button>
+    <button class="side-item" data-nav="proxy">代理</button>
+    <button class="side-item" data-nav="files">文件</button>
+    <button class="side-item" data-nav="studio">创作工坊</button>
+    <div class="side-group">其他</div>
+    <button class="side-item" data-nav="settings">设置</button>
+    <div class="side-foot"><span id="verLabel">v0.1.0</span><button id="checkUpdateBtn" class="mini-btn">检查更新</button><span id="updateStatus" class="muted"></span></div>
+  </aside>
+  <main id="main">
+    <div id="pane-agents" class="pane">
+      <div class="tabs" id="agentTabs">
+        <button class="tab active" data-atab="members">成员列表</button>
+        <button class="tab" data-atab="skills">技能</button>
+        <button class="tab" data-atab="manage">智能体管理</button>
+      </div>
+      <div class="cols">
+        <section class="col-mid" id="agentMid"></section>
+        <section class="col-right" id="agentRight"></section>
+      </div>
+    </div>
+    <div id="pane-groups" class="pane hidden">
+      <div class="tabs" id="groupTabs">
+        <button class="tab active" data-gtab="chat">群聊</button>
+        <button class="tab" data-gtab="settings">群聊设置</button>
+      </div>
+      <div class="cols">
+        <section class="col-mid" id="groupMid"></section>
+        <section class="col-right" id="groupRight"></section>
+      </div>
+    </div>
+    <div id="pane-generic" class="pane hidden">
+      <div class="cols"><section class="col-right wide" id="genericRight"></section></div>
+    </div>
+  </main>
+</div>
+<div id="descPop" class="desc-pop hidden"></div>
+<div id="ctxMenu" class="ctx-menu hidden"></div>
+<div id="modalRoot"></div>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,59 @@
+{
+  "author": "zmfs9192",
+  "build": {
+    "appId": "com.zmfs9192.toolkit",
+    "copyright": "Copyright © zmfs9192",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "nsis": {
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "oneClick": false,
+      "shortcutName": "toolkit"
+    },
+    "productName": "toolkit",
+    "publish": {
+      "owner": "zmfs9192",
+      "provider": "github",
+      "releaseType": "release",
+      "repo": "toolkit"
+    },
+    "win": {
+      "target": [
+        {
+          "arch": [
+            "x64"
+          ],
+          "target": "nsis"
+        }
+      ]
+    }
+  },
+  "dependencies": {
+    "electron-updater": "^6.3.0"
+  },
+  "description": "智能体群聊工作台 — Windows 桌面版 (Electron)",
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.0"
+  },
+  "license": "MIT",
+  "main": "src/main.js",
+  "name": "toolkit",
+  "private": true,
+  "scripts": {
+    "build": "npm run build:win",
+    "build:win": "electron-builder --win --x64",
+    "dev": "electron .",
+    "dist": "electron-builder --win --x64 --publish never",
+    "pack": "electron-builder --win --x64 --dir",
+    "start": "electron ."
+  },
+  "version": "0.1.0"
+}

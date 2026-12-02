@@ -1,0 +1,140 @@
+// toolkit — Electron main process.
+// Real local desktop app: window, local JSON persistence in the user-data
+// directory (with build-marker / old-archive invalidation, as required),
+// and in-app updates from github.com/zmfs9192/toolkit releases.
+'use strict';
+const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const path = require('path');
+const fs = require('fs');
+
+const APP_BUILD = 'toolkit-0.1.0';
+const STATE_FILE = 'toolkit-state.json';
+
+function userDataDir() { return app.getPath('userData'); }
+function statePath() { return path.join(userDataDir(), STATE_FILE); }
+
+/** Load persisted state. Any state whose build marker does not match the
+ *  current build is discarded wholesale (old-archive invalidation) and the
+ *  app starts from the seed state. Returns null when there is no usable state. */
+function loadState() {
+  try {
+    const raw = fs.readFileSync(statePath(), 'utf8');
+    const data = JSON.parse(raw);
+    if (!data || data.build !== APP_BUILD) return null; // old archive: discard
+    return data.state || null;
+  } catch { return null; }
+}
+
+function saveState(state) {
+  try {
+    fs.mkdirSync(userDataDir(), { recursive: true });
+    fs.writeFileSync(statePath(), JSON.stringify({ build: APP_BUILD, savedAt: new Date().toISOString(), state }, null, 2), 'utf8');
+    return true;
+  } catch (e) { return false; }
+}
+
+let win = null;
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1280, height: 800, minWidth: 960, minHeight: 600,
+    title: 'toolkit — 智能体群聊工作台',
+    backgroundColor: '#15161a',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true, nodeIntegration: false, sandbox: true,
+    },
+  });
+  win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  win.on('closed', () => { win = null; });
+}
+
+app.whenReady().then(() => {
+  createWindow();
+  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+  // electron-updater is loaded lazily so `electron .` still works before install.
+  try {
+    const { autoUpdater } = require('electron-updater');
+    autoUpdater.autoDownload = false;
+    autoUpdater.autoInstallOnAppQuit = true;
+    autoUpdater.on('update-available', (info) => win?.webContents.send('toolkit:update-available', info && info.version ? String(info.version) : ''));
+    autoUpdater.on('update-not-available', () => win?.webContents.send('toolkit:update-not-available'));
+    autoUpdater.on('error', (err) => win?.webContents.send('toolkit:update-error', String(err && err.message ? err.message : err)));
+    autoUpdater.on('update-downloaded', () => win?.webContents.send('toolkit:update-downloaded'));
+    ipcMain.handle('toolkit:check-for-updates', async () => { try { return await autoUpdater.checkForUpdates(); } catch (e) { return { error: String(e && e.message ? e.message : e) }; } });
+    ipcMain.handle('toolkit:download-update', async () => { try { await autoUpdater.downloadUpdate(); return { ok: true }; } catch (e) { return { ok: false, error: String(e && e.message ? e.message : e) }; } });
+    ipcMain.handle('toolkit:quit-and-install', () => { autoUpdater.quitAndInstall(); return { ok: true }; });
+  } catch (e) { /* updater unavailable in dev / before install — UI still works */ }
+});
+
+app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+
+ipcMain.handle('toolkit:load-state', () => ({ build: APP_BUILD, state: loadState() }));
+ipcMain.handle('toolkit:save-state', (_e, state) => ({ ok: saveState(state) }));
+ipcMain.handle('toolkit:app-info', () => ({ name: 'toolkit', version: app.getVersion(), build: APP_BUILD, platform: process.platform, userDataDir: userDataDir() }));
+ipcMain.handle('toolkit:export-json', async (_e, { filename, content }) => {
+  const r = await dialog.showSaveDialog(win, { defaultPath: filename || 'toolkit-export.json', filters: [{ name: 'JSON', extensions: ['json'] }] });
+  if (r.canceled || !r.filePath) return { ok: false, canceled: true };
+  fs.writeFileSync(r.filePath, content, 'utf8'); return { ok: true, path: r.filePath };
+});
+ipcMain.handle('toolkit:import-json', async () => {
+  const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name: 'JSON', extensions: ['json'] }] });
+  if (r.canceled || !r.filePaths[0]) return { ok: false, canceled: true };
+  return { ok: true, content: fs.readFileSync(r.filePaths[0], 'utf8') };
+});
+ipcMain.handle('toolkit:open-external', (_e, url) => { shell.openExternal(url); return { ok: true }; });
+
+// ---- Real upstream request path (Node fetch, no CORS, no faked results) ----
+// POST {endpoint}/chat/completions (OpenAI-compatible) with streaming read so
+// TTFT (first byte) is a real measurement. Returns ok:false with the real
+// HTTP status / network error — never a simulated reply. Callers must check
+// for a missing apiKey first and surface that instead of calling this.
+async function doLlmCall({ endpoint, model, apiKey, messages, temperature, timeoutMs }) {
+  const base = String(endpoint || '').replace(/\/+$/, '');
+  const started = Date.now();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), Math.max(1000, timeoutMs || 120000));
+  try {
+    const res = await fetch(base + '/chat/completions', {
+      method: 'POST', signal: ctrl.signal,
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + apiKey },
+      body: JSON.stringify({ model, messages, temperature: temperature ?? 0.7, stream: true }),
+    });
+    if (!res.ok || !res.body) {
+      const text = await res.text().catch(() => '');
+      return { ok: false, status: res.status, error: 'HTTP ' + res.status + (text ? ': ' + text.slice(0, 300) : ''), totalMs: Date.now() - started };
+    }
+    const reader = res.body.getReader(); const dec = new TextDecoder();
+    let out = '', ttftMs = null, buf = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (ttftMs === null) ttftMs = Date.now() - started;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split('\n'); buf = lines.pop();
+      for (const line of lines) {
+        const t = line.trim(); if (!t.startsWith('data:')) continue;
+        const d = t.slice(5).trim(); if (d === '[DONE]') continue;
+        try { const j = JSON.parse(d); const c = j.choices && j.choices[0] && j.choices[0].delta && j.choices[0].delta.content; if (c) out += c; } catch { /* ignore partial SSE frames */ }
+      }
+      if (Date.now() - started > Math.max(1000, timeoutMs || 120000)) { try { await reader.cancel(); } catch {} break; }
+    }
+    return { ok: true, status: 200, text: out, ttftMs, totalMs: Date.now() - started };
+  } catch (e) {
+    return { ok: false, status: 0, error: String(e && e.name === 'AbortError' ? '请求超时' : (e && e.message ? e.message : e)), totalMs: Date.now() - started };
+  } finally { clearTimeout(timer); }
+}
+ipcMain.handle('toolkit:llm-call', async (_e, args) => doLlmCall(args || {}));
+
+// Lightweight credential / connectivity probe: GET {endpoint}/models with the
+// key. 200 = credential accepted, 401/403 = credential rejected, anything
+// else = the real status. No fake success.
+ipcMain.handle('toolkit:probe-endpoint', async (_e, { endpoint, apiKey }) => {
+  const base = String(endpoint || '').replace(/\/+$/, '');
+  const started = Date.now();
+  try {
+    const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 10000);
+    const res = await fetch(base + '/models', { signal: ctrl.signal, headers: apiKey ? { Authorization: 'Bearer ' + apiKey } : {} });
+    clearTimeout(timer);
+    return { ok: res.ok, status: res.status, latencyMs: Date.now() - started };
+  } catch (e) { return { ok: false, status: 0, latencyMs: Date.now() - started, error: String(e && e.message ? e.message : e) }; }
+});
