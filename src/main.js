@@ -6,8 +6,9 @@
 const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 
-const APP_BUILD = 'toolkit-0.2.0';
+const APP_BUILD = 'toolkit-0.3.0';
 const STATE_FILE = 'toolkit-state.json';
 
 function userDataDir() { return app.getPath('userData'); }
@@ -68,6 +69,19 @@ app.whenReady().then(() => {
 
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
 
+ipcMain.handle('toolkit:sys-stats', async () => {
+  const snap = () => os.cpus().map(c => { const t = c.times; return { idle: t.idle, total: t.user + t.nice + t.sys + t.idle + t.irq }; });
+  const a = snap(); await new Promise(r => setTimeout(r, 300)); const b = snap();
+  let idle = 0, total = 0; for (let i = 0; i < a.length; i++) { idle += b[i].idle - a[i].idle; total += b[i].total - a[i].total; }
+  const cpuPct = total ? Math.round((1 - idle / total) * 100) : 0;
+  const totalMem = os.totalmem(), freeMem = os.freemem();
+  let gpu = null;
+  try { const info = await app.getGPUInfo('basic'); const dev = info && info.gpuDevice && info.gpuDevice[0]; gpu = dev ? (dev.deviceName || null) : null; } catch {}
+  const c0 = os.cpus()[0] || {};
+  return { cpuPct, cores: os.cpus().length, speedGHz: c0.speed ? (c0.speed / 1000).toFixed(2) : null, cpuModel: c0.model || null,
+    memUsedGB: ((totalMem - freeMem) / 1073741824).toFixed(1), memTotalGB: (totalMem / 1073741824).toFixed(1),
+    memPct: Math.round((1 - freeMem / totalMem) * 100), hostname: os.hostname(), gpu };
+});
 ipcMain.handle('toolkit:load-state', () => ({ build: APP_BUILD, state: loadState() }));
 ipcMain.handle('toolkit:save-state', (_e, state) => ({ ok: saveState(state) }));
 ipcMain.handle('toolkit:app-info', () => ({ name: 'toolkit', version: app.getVersion(), build: APP_BUILD, platform: process.platform, userDataDir: userDataDir() }));
@@ -140,7 +154,7 @@ async function httpFetch(url, { method, headers, body, timeoutMs } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), Math.max(1000, timeoutMs || 15000));
   try {
-    const res = await fetch(url, { method: method || 'GET', signal: ctrl.signal, headers: { 'User-Agent': 'toolkit/0.2.0', ...(headers || {}) }, body });
+    const res = await fetch(url, { method: method || 'GET', signal: ctrl.signal, headers: { 'User-Agent': 'toolkit/0.3.0', ...(headers || {}) }, body });
     const text = await res.text().catch(() => '');
     return { ok: res.ok, status: res.status, text: text.slice(0, 200000), latencyMs: Date.now() - started };
   } catch (e) { return { ok: false, status: 0, error: String(e && e.name === 'AbortError' ? '请求超时' : (e && e.message ? e.message : e)), latencyMs: Date.now() - started }; }

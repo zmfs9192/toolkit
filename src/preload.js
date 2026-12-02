@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld('toolkit', {
   loadState: () => ipcRenderer.invoke('toolkit:load-state'),
   saveState: (state) => ipcRenderer.invoke('toolkit:save-state', state),
   appInfo: () => ipcRenderer.invoke('toolkit:app-info'),
+  sysStats: () => ipcRenderer.invoke('toolkit:sys-stats'),
   exportJson: (filename, content) => ipcRenderer.invoke('toolkit:export-json', { filename, content }),
   importJson: () => ipcRenderer.invoke('toolkit:import-json'),
   openExternal: (url) => ipcRenderer.invoke('toolkit:open-external', url),
