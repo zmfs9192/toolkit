@@ -2,3 +2,8 @@ node_modules/
 dist/
 *.log
 .DS_Store
+builder-debug.yml
+win-unpacked
+src-tauri/target/
+src-tauri/gen/
+src-tauri/icons/
