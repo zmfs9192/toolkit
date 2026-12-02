@@ -39,7 +39,7 @@
     "electron-updater": "^6.3.0",
     "undici": "^6.29.1"
   },
-  "description": "智能体群聊工作台 — Windows 桌面版 (Electron)",
+  "description": "智能体群聊工作台 — Windows 桌面版 (Tauri, Rust 内核；0.5.0 起不再用 Electron)",
   "devDependencies": {
     "electron": "^35.0.0",
     "electron-builder": "^26.0.0"
@@ -50,12 +50,16 @@
   "private": true,
   "scripts": {
     "bump": "node scripts/bump-version.js",
-    "build": "npm run build:win",
+    "build": "npm run build:tauri",
+    "build:tauri": "npx --yes @tauri-apps/cli@2 build",
     "build:win": "electron-builder --win --x64",
-    "dev": "electron .",
+    "dev": "npx --yes @tauri-apps/cli@2 dev",
+    "dev:electron": "electron .",
     "dist": "electron-builder --win --x64 --publish never",
     "pack": "electron-builder --win --x64 --dir",
-    "start": "electron ."
+    "start": "npx --yes @tauri-apps/cli@2 dev",
+    "tauri": "tauri",
+    "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml"
   },
-  "version": "0.4.2"
+  "version": "0.5.0"
 }
