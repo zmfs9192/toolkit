@@ -1268,7 +1268,15 @@ mod tests {
         let j: Value = r.json().await.unwrap();
         assert_eq!(j["ok"], false);
         assert!(j["error"].as_str().unwrap().contains("BLOCKED"));
-        // 8. mouse_move on Linux without xdotool -> INPUT_DRIVER_UNAVAILABLE
+        // 8. mouse_move is platform-dependent — the old assertion assumed
+        // Linux without xdotool, so it failed on Windows CI where the real
+        // PowerShell + user32 driver runs and SetCursorPos succeeds
+        // (ok=true, no "error" field). Assert the correct behaviour per
+        // platform instead of weakening the check to "anything goes":
+        //   Windows: the real driver must succeed (first real Windows
+        //     verification of mouse_move, not a fake success — run_ps only
+        //     returns ok=true when powershell.exe itself exits 0).
+        //   Linux without xdotool: honest INPUT_DRIVER_UNAVAILABLE.
         let r = client
             .post(format!("http://127.0.0.1:{port}/v1/tools/call"))
             .header("Authorization", format!("Bearer {token}"))
@@ -1277,8 +1285,13 @@ mod tests {
             .await
             .unwrap();
         let j: Value = r.json().await.unwrap();
-        assert_eq!(j["ok"], false);
-        assert!(j["error"].as_str().unwrap().contains("INPUT_DRIVER_UNAVAILABLE"));
+        if cfg!(windows) {
+            assert_eq!(j["ok"], true);
+            assert_eq!(j["driver"], "powershell-user32");
+        } else {
+            assert_eq!(j["ok"], false);
+            assert!(j["error"].as_str().unwrap().contains("INPUT_DRIVER_UNAVAILABLE"));
+        }
         handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
