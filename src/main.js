@@ -8,7 +8,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 
-const APP_BUILD = 'toolkit-0.3.0';
+const APP_BUILD = 'toolkit-0.4.0';
 const STATE_FILE = 'toolkit-state.json';
 
 function userDataDir() { return app.getPath('userData'); }
@@ -35,6 +35,8 @@ function saveState(state) {
 }
 
 let win = null;
+let remote = null; // 远程接管 control plane (src/remote.js); created after app ready.
+function remoteEvent(payload) { try { win?.webContents.send('toolkit:remote-event', payload); } catch {} }
 function createWindow() {
   win = new BrowserWindow({
     width: 1280, height: 800, minWidth: 960, minHeight: 600,
@@ -49,7 +51,14 @@ function createWindow() {
   win.on('closed', () => { win = null; });
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
+  // Remote takeover: master switch is DEFAULT OFF; if the user left it on,
+  // resume the server from the persisted config (remote-config.json).
+  try {
+    const { createRemote } = require('./remote');
+    remote = createRemote(userDataDir(), remoteEvent);
+    if (remote.getConfig().enabled) await remote.start();
+  } catch (e) { /* remote unavailable — UI still works */ }
   createWindow();
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
   // electron-updater is loaded lazily so `electron .` still works before install.
@@ -68,6 +77,19 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+app.on('before-quit', () => { try { remote?.stop('应用退出，接管服务已关闭'); } catch {} });
+
+// ---- Remote takeover IPC (Controller > 远程接管) ----
+const remoteOrErr = () => remote || null;
+ipcMain.handle('toolkit:remote-status', () => remoteOrErr() ? remote.status() : { enabled: false, listening: false, port: 0, clients: [], sessions: [], pending: [], audit: [], tools: [] });
+ipcMain.handle('toolkit:remote-set-config', async (_e, cfg) => remoteOrErr() ? remote.setConfig(cfg || {}) : { ok: false, error: '远程接管服务不可用' });
+ipcMain.handle('toolkit:remote-create-client', (_e, args) => remoteOrErr() ? remote.createClient(args || {}) : { ok: false, error: '远程接管服务不可用' });
+ipcMain.handle('toolkit:remote-revoke-client', (_e, id) => remoteOrErr() ? remote.revokeClient(id) : { ok: false, error: '远程接管服务不可用' });
+ipcMain.handle('toolkit:remote-approve-session', (_e, id, minutes) => remoteOrErr() ? remote.approveSession(id, minutes) : { ok: false, error: '远程接管服务不可用' });
+ipcMain.handle('toolkit:remote-reject-session', (_e, id) => remoteOrErr() ? remote.rejectSession(id) : { ok: false, error: '远程接管服务不可用' });
+ipcMain.handle('toolkit:remote-disconnect-session', (_e, id) => remoteOrErr() ? remote.disconnectSession(id) : { ok: false, error: '远程接管服务不可用' });
+ipcMain.handle('toolkit:remote-kill-all', () => remoteOrErr() ? remote.killAllSessions('用户一键断开全部会话') : { ok: false, error: '远程接管服务不可用' });
+ipcMain.handle('toolkit:remote-screenshot', async () => remoteOrErr() ? remote.screenshot() : { ok: false, error: '远程接管服务不可用' });
 
 ipcMain.handle('toolkit:sys-stats', async () => {
   const snap = () => os.cpus().map(c => { const t = c.times; return { idle: t.idle, total: t.user + t.nice + t.sys + t.idle + t.irq }; });
@@ -154,7 +176,7 @@ async function httpFetch(url, { method, headers, body, timeoutMs } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), Math.max(1000, timeoutMs || 15000));
   try {
-    const res = await fetch(url, { method: method || 'GET', signal: ctrl.signal, headers: { 'User-Agent': 'toolkit/0.3.0', ...(headers || {}) }, body });
+    const res = await fetch(url, { method: method || 'GET', signal: ctrl.signal, headers: { 'User-Agent': 'toolkit/0.4.0', ...(headers || {}) }, body });
     const text = await res.text().catch(() => '');
     return { ok: res.ok, status: res.status, text: text.slice(0, 200000), latencyMs: Date.now() - started };
   } catch (e) { return { ok: false, status: 0, error: String(e && e.name === 'AbortError' ? '请求超时' : (e && e.message ? e.message : e)), latencyMs: Date.now() - started }; }

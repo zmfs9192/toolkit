@@ -176,6 +176,7 @@ function seedState() {
       { v: '0.1.0', t: '2026-12-02', text: 'Electron 桌面版首版：工作台 UI、真实 API 调用、成本账本。' },
       { v: '0.2.0', t: '2026-12-02', text: '按原型文字总结还原：12 种接入表单、群聊调度、熔断半开探测、监控、控制器、迭代、全局指令与记忆库。' },
       { v: '0.3.0', t: '2026-12-02', text: '按原型源码逐屏还原：窗口/侧栏/种子数据/各页结构与 CSS token 与原型一致。' },
+      { v: '0.4.0', t: '2026-12-02', text: '控制器新增远程接管：本机接管服务（多 AI 令牌 + 逐次批准 + 审计），默认关闭。' },
     ],
     promptTemplates: [{ id: 'pt1', name: '周报模板', content: '请按“本周完成 / 下周计划 / 风险”三段生成周报。' }],
     imageRecords: [], videoRecords: [],
@@ -234,6 +235,9 @@ function seedState() {
       { id: 'kb11', name: '报告.pdf', kind: '下载', size: '4.2 MB', when: '今天', chunks: 0, indexed: false, content: '' },
     ],
     settings: { sizeMode: '标准', theme: 'dark', pin: '1234', autoLockMin: 10, superKey: 'Ctrl+K', lang: '中文', notify: true, iconScale: 1, menuLayout: '默认' },
+    // 远程接管：总开关默认关闭；令牌明文永不存入本状态（只在主进程以哈希保存，
+    // 创建时只显示一次），导出工作区时会把本节的 AI 列表整体剥离。
+    remote: { enabled: false, port: 18721, allowTailnet: false, sessionMinutes: 30, clients: [], sessions: [], pending: [], audit: [] },
     ui: { nav: 'agents', atab: 'members', gtab: 'chat', grpView: 'grpDash', mgmtView: 'manage', monitorView: 'metrics', breakerView: 'strategy', isoView: 'active', openRoomId: null, grpSettingId: null, ledgerRange: 'today', costRange: 'today', dashRange: 'today', studioView: 'prompt', ghTab: 'manage', codeSelected: null, browserSelected: null, selectedTrace: null, roomMgmtOpen: false, midCollapsed: false, breakerScope: 'global', breakerScopeId: null, sizeMode: '标准' },
   };
 }
@@ -246,13 +250,17 @@ function ensureState(s) {
   s.settings = { ...d.settings, ...(s.settings || {}) };
   s.ui = { ...d.ui, ...(s.ui || {}) };
   s.fileIndex = { ...d.fileIndex, ...(s.fileIndex || {}) };
+  s.remote = { ...d.remote, ...(s.remote || {}) };
+  s.remote.clients = s.remote.clients || []; s.remote.sessions = s.remote.sessions || []; s.remote.pending = s.remote.pending || []; s.remote.audit = s.remote.audit || [];
   s.agentFilter = s.agentFilter || { q: '', status: 'all', method: 'all' };
   s.agents.forEach(a => { a.auth = a.auth || {}; if (a.memory === undefined) a.memory = true; if (a.search === undefined) a.search = true; a.tools = a.tools || []; a.caps = a.caps || []; if (a.budget === undefined) a.budget = 50; });
   s.groups.forEach(g => { if (g.schedMode === undefined) g.schedMode = '全员并发回复'; if (g.hostSummary === undefined) g.hostSummary = ''; });
   return s;
 }
 let S = ensureState(seedState());
-let appInfo = { version: '0.3.0', build: 'toolkit-0.3.0' };
+let appInfo = { version: '0.4.0', build: 'toolkit-0.4.0' };
+let remoteOnceToken = ''; // 创建 AI 接入时只显示一次的令牌明文，不存入 S，不参与持久化/导出。
+let remotePollTimer = null;
 let sysStats = null;
 async function refreshSysStats() { try { if (window.toolkit && window.toolkit.sysStats) sysStats = await window.toolkit.sysStats(); } catch {} if (S.ui.nav === 'controller') render(); }
 let saveTimer = null;
@@ -1325,7 +1333,7 @@ function renderGeneric() {
       right.innerHTML = head('数据') + `<div class="card"><b><span class="desc-name" data-desc="工作区 JSON 的导出与导入。备份与恢复功能已删除，这里只有导出 / 导入。">数据</span></b>
       <p><button class="btn" id="expBtn">导出工作区 JSON（自动剥离凭据）</button> <button class="btn" id="impBtn">导入工作区 JSON</button></p>
       <button class="btn danger" id="clearBtn">清理全部数据（需二次确认）</button></div>`;
-      right.querySelector('#expBtn').addEventListener('click', async () => { const copy = JSON.parse(JSON.stringify(S)); copy.agents.forEach(a => { a.apiKey = ''; a.token = ''; }); copy.vault = []; await window.toolkit.exportJson('toolkit-workspace.json', JSON.stringify({ v: 8, state: copy }, null, 2)); });
+      right.querySelector('#expBtn').addEventListener('click', async () => { const copy = JSON.parse(JSON.stringify(S)); copy.agents.forEach(a => { a.apiKey = ''; a.token = ''; }); copy.vault = []; copy.remote = { enabled: false, port: 18721, allowTailnet: false, sessionMinutes: 30, clients: [], sessions: [], pending: [], audit: [] }; await window.toolkit.exportJson('toolkit-workspace.json', JSON.stringify({ v: 8, state: copy }, null, 2)); });
       right.querySelector('#impBtn').addEventListener('click', async () => { const r = await window.toolkit.importJson(); if (!r.ok || r.canceled) return; try { const d = JSON.parse(r.content); if (!d || d.v > 8 || !d.state || !d.state.agents) throw new Error('文件格式不正确'); S = ensureState(d.state); persist(); render(); } catch (e) { alert('导入失败：' + e.message); } });
       right.querySelector('#clearBtn').addEventListener('click', () => { if (!confirm('确定清理全部数据？')) return; if (!confirm('再次确认：全部智能体、群聊与记录都会被清空。')) return; S = ensureState(seedState()); persist(); render(); });
     } else if (setView === 'trash') {
@@ -1593,7 +1601,7 @@ function renderGeneric() {
     el.querySelectorAll('[data-dirty-del]').forEach(b => b.addEventListener('click', () => { S.dirty.splice(+b.dataset.dirtyDel, 1); persist(); render(); }));
     el.querySelector('#uiInspect').addEventListener('change', e => { S.ui.inspect = e.target.checked; persist(); toast(S.ui.inspect ? 'UI 检查已开启：点击任意元素查看其标签' : 'UI 检查已关闭'); });
     // Prototype controller: middle sub-nav list + right content per sub-page.
-    const ctrlTabs = [['overview', '控制总览'], ['duty', 'AI 助手'], ['sched', '资源调度'], ['browser', '浏览器控制'], ['desktop', '桌面控制'], ['terminal', '终端'], ['files', '文件管理'], ['perms', '权限管理'], ['logs', '执行日志'], ['sys', '系统设置']];
+    const ctrlTabs = [['overview', '控制总览'], ['duty', 'AI 助手'], ['sched', '资源调度'], ['browser', '浏览器控制'], ['desktop', '桌面控制'], ['terminal', '终端'], ['files', '文件管理'], ['perms', '权限管理'], ['logs', '执行日志'], ['remote', '远程接管'], ['sys', '系统设置']];
     const ctrlView = S.ui.ctrlView || 'overview';
     const pages = {}; ctrlTabs.forEach(([k]) => { const d = document.createElement('div'); d.dataset.ctrlPage = k; pages[k] = d; });
     const classify = (node) => {
@@ -1617,6 +1625,10 @@ function renderGeneric() {
     pages.files.innerHTML = S.codeFiles.map(f => `<div class="row"><div style="flex:1"><b>${esc(f.name)}</b><div class="muted">${(f.content || '').length} 字符</div></div><button class="mini-btn" data-ctrl-open-code="${f.id}">打开</button></div>`).join('');
     pages.files.querySelectorAll('[data-ctrl-open-code]').forEach(b => b.addEventListener('click', () => { S.ui.codeSelected = b.dataset.ctrlOpenCode; navTo('code'); }));
     pages.logs.innerHTML = `<div class="card"><b>执行日志</b>${S.events.slice(0, 30).map(e => `<div class="sub">${esc(new Date(e.t).toLocaleString())} ${esc(e.text)}</div>`).join('') || '<p class="muted">暂无执行记录</p>'}</div>`;
+    // ---------- 远程接管 (computer-use): 控制器第 11 个子页 ----------
+    // 总开关默认关闭；令牌只显示一次；每次会话都要用户批准；全部动作进审计。
+    pages.remote.innerHTML = renderRemotePage();
+    bindRemotePage(pages.remote);
     // Overview: real resource cards + recent activity (no cost ledger here).
     const st = sysStats || {};
     const actSrc = (text) => /终端/.test(text) ? '终端' : /桌面/.test(text) ? '桌面控制' : /权限/.test(text) ? '权限管理' : /浏览器/.test(text) ? '浏览器控制' : /AI|助手/.test(text) ? 'AI 助手' : '系统';
@@ -1638,6 +1650,7 @@ function renderGeneric() {
       files: '<svg viewBox="0 0 24 24" width="14" height="14"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>',
       perms: '<svg viewBox="0 0 24 24" width="14" height="14"><path d="M12 3 5 5.6v5.2c0 4.6 3 8 7 9.7 4-1.7 7-5.1 7-9.7V5.6L12 3Z"/></svg>',
       logs: '<svg viewBox="0 0 24 24" width="14" height="14"><path d="M4 6h16M4 12h16M4 18h10"/></svg>',
+      remote: '<svg viewBox="0 0 24 24" width="14" height="14"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6M12 16v4"/><path d="M7 12l2.5-2.5L12 12l2.5-2.5L17 12"/></svg>',
       sys: '<svg viewBox="0 0 24 24" width="14" height="14"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1"/></svg>',
     };
     const tabName = (ctrlTabs.find(([k]) => k === ctrlView) || ['overview', '控制总览'])[1];
@@ -1650,7 +1663,7 @@ function renderGeneric() {
     mid.querySelector('#safeModeSw').addEventListener('click', () => { S.settings.safeMode = S.settings.safeMode === false ? true : false; persist(); render(); });
     right.innerHTML = `<div class="pane-head"><button class="collapse-btn" data-ctrl-back title="返回控制总览">‹</button><span class="title">${tabName}</span><button class="btn danger" id="estopBtn2">一键急停</button><span class="status-pill ok" style="font-size:12px;padding:4px 10px">● 已连接·本机</span></div>${S.emergency ? `<div class="card" style="border-color:var(--danger)"><b>紧急急停已触发：AI 控制已冻结，资源锁已强制释放。</b> <button class="btn primary" id="resumeCtrl2">恢复控制器运行</button></div>` : ''}<div id="ctrlPage"></div>`;
     right.querySelector('[data-ctrl-back]').addEventListener('click', () => { S.ui.ctrlView = 'overview'; persist(); render(); });
-    right.querySelector('#estopBtn2').addEventListener('click', () => { if (S.settings.safeMode !== false && !confirm('确定触发紧急急停？AI 控制将冻结，资源锁将强制释放。')) return; S.emergency = true; S.locks.forEach(l => { l.holder = '—'; l.expiresAt = 0; }); logEvent('紧急急停已触发'); addChangelog('触发紧急急停'); persist(); render(); });
+    right.querySelector('#estopBtn2').addEventListener('click', () => { if (S.settings.safeMode !== false && !confirm('确定触发紧急急停？AI 控制将冻结，资源锁将强制释放。')) return; S.emergency = true; S.locks.forEach(l => { l.holder = '—'; l.expiresAt = 0; }); if (window.toolkit && window.toolkit.remoteKillAll) window.toolkit.remoteKillAll(); logEvent('紧急急停已触发'); addChangelog('触发紧急急停'); persist(); render(); });
     const res2 = right.querySelector('#resumeCtrl2'); if (res2) res2.addEventListener('click', () => { S.emergency = false; logEvent('控制器已恢复运行'); persist(); render(); });
     right.querySelector('#ctrlPage').appendChild(pages[ctrlView]);
 
@@ -2108,6 +2121,98 @@ function alignControlGroups() {
 }
 window.addEventListener('resize', () => alignControlGroups());
 
+// ---------- 远程接管 (控制器 > 远程接管) ----------
+// 服务端在主进程 (src/remote.js)：本机 HTTP，令牌 + 逐次批准 + 审计。
+// 令牌明文只存在 remoteOnceToken（内存变量），不进 S、不持久化、不导出。
+function remoteScopeName(c) { return c.scope === 'desktop' ? '整台电脑' : '仅工作台'; }
+function remoteClientStatus(c) { if (c.revoked) return '已撤销'; if (c.expiresAt && Date.now() > c.expiresAt) return '已过期'; return '可用'; }
+let remoteRefreshing = false;
+async function refreshRemoteStatus() {
+  if (!window.toolkit || !window.toolkit.remoteStatus || remoteRefreshing) return;
+  remoteRefreshing = true;
+  try {
+    const st = await window.toolkit.remoteStatus();
+    if (!st) return;
+    S.remote.enabled = !!st.enabled; if (st.port) S.remote.port = st.port;
+    S.remote.clients = st.clients || S.remote.clients;
+    S.remote.sessions = st.sessions || [];
+    S.remote.pending = st.pending || [];
+    if (st.audit) S.remote.audit = st.audit.slice(0, 100);
+    if (S.ui.nav === 'controller' && S.ui.ctrlView === 'remote' && !document.activeElement?.matches('input,textarea,select')) render();
+  } catch {}
+  remoteRefreshing = false;
+}
+function renderRemotePage() {
+  const R = S.remote;
+  const listening = R.enabled && (R.sessions !== undefined);
+  return `<div class="card" style="border-color:${R.enabled ? 'var(--ok)' : 'var(--line)'}"><b><span class="desc-name" data-desc="总开关默认关闭。关闭后接管服务立即停止，全部会话当场断开。">远程接管 · 总开关</span></b>
+    <div class="row"><span>接管服务</span><button class="switch ${R.enabled ? 'on' : ''}" id="rmMaster" role="switch"></button><b>${R.enabled ? '已开启' : '已关闭（默认）'}</b></div>
+    <div class="row"><span>监听地址</span><b>127.0.0.1:${R.port}</b><span class="muted">仅本机</span></div>
+    <div class="row"><span>端口</span><input class="num" type="number" id="rmPort" value="${R.port}" min="1024" max="65535"><span class="muted">改端口后需重开总开关</span></div>
+    <div class="row"><span>单次会话时长</span><select id="rmMins">${[15, 30, 60, 120].map(m => `<option value="${m}" ${R.sessionMinutes === m ? 'selected' : ''}>${m} 分钟</option>`).join('')}</select></div>
+    <div class="row"><span class="desc-name" data-desc="勾选后服务同时监听 0.0.0.0，你的 Tailscale 内网设备可用尾网地址访问同一端口；仍需令牌 + 逐次批准，不会暴露到公网。">允许 Tailscale 内网访问</span><input type="checkbox" id="rmTail" ${R.allowTailnet ? 'checked' : ''}></div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px"><button class="btn danger" id="rmKillAll">立即断开全部会话</button><button class="btn" id="rmShot">刷新屏幕预览</button></div>
+    <p class="muted">接管一次会话要过两道关：AI 须持有效令牌，且你要在下方“待批准”里点批准；会话到期自动断开。紧急急停也会断开全部接管会话。</p></div>
+  <div class="card"><b>当前屏幕预览（本机截图，不经过网络）</b><div id="rmShotBox"><p class="muted">点“刷新屏幕预览”查看。</p></div></div>
+  ${R.pending.length ? `<div class="card" style="border-color:var(--warn)"><b>待批准的接管请求（${R.pending.length}）</b>${R.pending.map(p => `<div class="row"><div style="flex:1"><b>${esc(p.name)}</b><div class="muted">${esc(p.tool || '连接')} · ${esc(new Date(p.requestedAt).toLocaleString())}</div></div><button class="btn primary" data-rm-approve="${p.id}">批准本次会话</button><button class="btn" data-rm-reject="${p.id}">拒绝</button></div>`).join('')}</div>` : ''}
+  <div class="card"><b>进行中的会话（${R.sessions.length}）</b>${R.sessions.map(s => `<div class="row"><div style="flex:1"><b>${esc(s.name)}</b><div class="muted">${remoteScopeName(s)}${s.readOnly ? ' · 只读' : ''} · 到期 ${esc(new Date(s.expiresAt).toLocaleTimeString())} · 最近动作 ${esc(s.lastTool || '—')}</div></div><button class="mini-btn" data-rm-disc="${s.id}">断开</button></div>`).join('') || '<p class="muted">当前没有进行中的接管会话。</p>'}</div>
+  <div class="card"><b>新增 AI 接入</b>
+    <label>AI 名称</label><input id="rmName" class="long" placeholder="例如：Muse / 豆包 / ChatGPT">
+    <label>范围</label><select id="rmScope"><option value="toolkit">仅工作台（只能操作 toolkit 窗口、读写应用数据目录）</option><option value="desktop">整台电脑（鼠标键盘、命令、打开应用、读写用户主目录）</option></select>
+    <div class="row"><span>只读（只能截图、列目录、读文件）</span><input type="checkbox" id="rmReadOnly"></div>
+    <label>允许打开的应用（整台电脑范围才生效，逗号分隔，如：notepad.exe, calc.exe；留空则不限制）</label><input id="rmApps" class="long" placeholder="notepad.exe, calc.exe">
+    <label>授权有效期</label><select id="rmExp"><option value="7">7 天</option><option value="30" selected>30 天</option><option value="90">90 天</option><option value="0">永不过期</option></select>
+    <button class="btn primary" id="rmAdd">生成令牌并新增</button>
+    <div id="rmOnceBox">${remoteOnceToken ? `<div class="card" style="border-color:var(--warn)"><b>令牌（只显示这一次，关闭后无法再查看，丢了请撤销重建）</b><div class="token-box">${esc(remoteOnceToken)}</div><button class="btn" id="rmCopyTok">复制令牌</button> <button class="btn" id="rmCloseTok">我已保存，关闭</button></div>` : ''}</div></div>
+  <div class="card"><b>AI 接入列表（${R.clients.length}）</b>${R.clients.map(c => `<div class="row"><div style="flex:1"><b>${esc(c.name)}</b><div class="muted">${remoteScopeName(c)}${c.readOnly ? ' · 只读' : ''} · ${remoteClientStatus(c)}${c.expiresAt ? ' · 到期 ' + esc(new Date(c.expiresAt).toLocaleDateString()) : ''}${c.lastUsedAt ? ' · 上次使用 ' + esc(new Date(c.lastUsedAt).toLocaleString()) : ''}</div></div><button class="mini-btn" data-rm-revoke="${c.id}" ${c.revoked ? 'disabled' : ''}>撤销</button></div>`).join('') || '<p class="muted">还没有接入的 AI。</p>'}</div>
+  <div class="card"><b>审计日志（最近 ${R.audit.length} 条 · 每次截图/点击/按键/命令/读文件都会记）</b><div class="audit-log">${R.audit.slice(0, 50).map(a => `<div class="sub">${esc(new Date(a.t).toLocaleString())} · ${esc(a.ai)} · ${esc(a.action)} · ${esc(a.detail || '')} · ${a.ok ? '成功' : '拒绝/失败' + (a.error ? '：' + esc(a.error) : '')}</div>`).join('') || '<p class="muted">暂无审计记录。</p>'}</div></div>
+  <div class="card"><b>给别的 AI 用的协议（与 Muse 完全相同）</b>
+    <p class="muted">本机服务：<code>http://127.0.0.1:${R.port}</code>（Tailscale 内网可用尾网地址 + 同一端口）。每个请求都要带 <code>Authorization: Bearer &lt;令牌&gt;</code>；令牌有效但没有已批准的会话时返回 <code>403 NEED_APPROVAL</code>，等你批准后重试。</p>
+    <p class="muted">MCP 式调用：<code>GET /v1/tools</code>（工具列表）、<code>POST /v1/tools/call {"tool":"screenshot","arguments":{}}</code>。工具：screenshot / mouse_move / mouse_click / type_text / key_press / shell_run / file_list / file_read / app_open。另有直连接口：<code>GET /v1/screenshot</code>、<code>POST /v1/input/mouse</code>、<code>POST /v1/shell</code>、<code>GET /v1/files?path=…</code>、<code>GET /v1/audit</code>。完整说明见仓库根目录 <code>REMOTE.md</code>。</p>
+    <p class="muted">Windows 键鼠走真实 Win32 调用（PowerShell + user32）；Linux 走 xdotool（没有则如实报错，不伪造成功）。命令有危险命令拦截，只读 AI 不能执行任何写操作。</p></div>`;
+}
+function bindRemotePage(el) {
+  const R = S.remote;
+  const master = el.querySelector('#rmMaster');
+  if (master) master.addEventListener('click', async () => {
+    const next = !R.enabled;
+    if (next && !confirm('开启远程接管？开启后持有令牌的 AI 在你批准会话后可以操作这台电脑。关闭总开关会立即断开全部会话。')) return;
+    const r = await window.toolkit.remoteSetConfig({ enabled: next, port: +el.querySelector('#rmPort').value || R.port, allowTailnet: el.querySelector('#rmTail').checked, sessionMinutes: +el.querySelector('#rmMins').value || 30 });
+    if (r && r.ok === false) { toast('开启失败：' + (r.error || ''), 'error'); return; }
+    R.enabled = next; if (r && r.port) R.port = r.port;
+    logEvent(next ? '远程接管已开启' : '远程接管已关闭，全部会话已断开');
+    persist(); render(); toast(next ? '远程接管已开启（默认会话 ' + R.sessionMinutes + ' 分钟）' : '远程接管已关闭', next ? 'success' : undefined);
+  });
+  el.querySelector('#rmPort')?.addEventListener('change', e => { R.port = +e.target.value || 18721; persist(); });
+  el.querySelector('#rmMins')?.addEventListener('change', e => { R.sessionMinutes = +e.target.value || 30; persist(); });
+  el.querySelector('#rmTail')?.addEventListener('change', e => { R.allowTailnet = e.target.checked; persist(); toast(e.target.checked ? '已允许 Tailscale 内网访问（仍需令牌 + 逐次批准）' : '已关闭 Tailscale 内网访问'); });
+  el.querySelector('#rmKillAll')?.addEventListener('click', async () => { await window.toolkit.remoteKillAll(); toast('已断开全部接管会话', 'success'); refreshRemoteStatus(); });
+  el.querySelector('#rmShot')?.addEventListener('click', async () => {
+    const box = el.querySelector('#rmShotBox'); if (!box) return;
+    box.innerHTML = '<p class="muted">截图中…</p>';
+    const r = await window.toolkit.remoteScreenshot();
+    box.innerHTML = r.ok ? `<img src="${r.image}" style="max-width:100%;border:1px solid var(--line);border-radius:8px" alt="当前屏幕截图">` : `<p class="muted">截图失败：${esc(r.error || '')}</p>`;
+  });
+  el.querySelectorAll('[data-rm-approve]').forEach(b => b.addEventListener('click', async () => { const r = await window.toolkit.remoteApproveSession(b.dataset.rmApprove, R.sessionMinutes); if (r && r.ok) { toast('已批准本次接管会话（' + R.sessionMinutes + ' 分钟）', 'success'); } else toast('批准失败：' + ((r && r.error) || ''), 'error'); refreshRemoteStatus(); }));
+  el.querySelectorAll('[data-rm-reject]').forEach(b => b.addEventListener('click', async () => { await window.toolkit.remoteRejectSession(b.dataset.rmReject); refreshRemoteStatus(); }));
+  el.querySelectorAll('[data-rm-disc]').forEach(b => b.addEventListener('click', async () => { await window.toolkit.remoteDisconnectSession(b.dataset.rmDisc); refreshRemoteStatus(); }));
+  el.querySelector('#rmAdd')?.addEventListener('click', async () => {
+    const name = el.querySelector('#rmName').value.trim();
+    if (!name) { toast('请先填写 AI 名称', 'warning'); return; }
+    const days = +el.querySelector('#rmExp').value;
+    const r = await window.toolkit.remoteCreateClient({ name, scope: el.querySelector('#rmScope').value, readOnly: el.querySelector('#rmReadOnly').checked, allowedApps: el.querySelector('#rmApps').value.trim(), expiresAt: days ? Date.now() + days * 86400000 : 0 });
+    if (!r || !r.token) { toast('新增失败：' + ((r && r.error) || ''), 'error'); return; }
+    remoteOnceToken = r.token;
+    if (r.client) R.clients = [...R.clients.filter(c => c.id !== r.client.id), r.client];
+    persist(); render(); toast('已新增 AI 接入，令牌只显示一次', 'success');
+  });
+  el.querySelector('#rmCopyTok')?.addEventListener('click', async () => { try { await navigator.clipboard.writeText(remoteOnceToken); toast('令牌已复制', 'success'); } catch { toast('复制失败，请手动选中复制'); } });
+  el.querySelector('#rmCloseTok')?.addEventListener('click', () => { remoteOnceToken = ''; render(); });
+  el.querySelectorAll('[data-rm-revoke]').forEach(b => b.addEventListener('click', async () => { if (!confirm('撤销该 AI 的接入？它的令牌立即失效，进行中的会话也会断开。')) return; await window.toolkit.remoteRevokeClient(b.dataset.rmRevoke); remoteOnceToken = ''; toast('已撤销'); refreshRemoteStatus(); }));
+  clearInterval(remotePollTimer);
+  remotePollTimer = setInterval(() => { if (S.ui.nav === 'controller' && S.ui.ctrlView === 'remote') refreshRemoteStatus(); }, 5000);
+}
+
 // ---------- sidebar: 最近聊天 (prototype RECENT, 2 entries) ----------
 function groupSub(g) {
   if (g.note) return g.note;
@@ -2173,6 +2278,9 @@ function render() {
   if (window.toolkit) {
     try { const info = await window.toolkit.appInfo(); appInfo = info; const vl = document.getElementById('verLabel'); if (vl) vl.textContent = 'v' + info.version; } catch {}
     try { const r = await window.toolkit.loadState(); if (r && r.state && r.state.agents) S = ensureState(r.state); } catch {}
+    // Remote-takeover events: register ONCE here, never in bindRemotePage
+    // (re-registering on every render would pile up listeners and freeze).
+    if (window.toolkit.onRemoteEvent) window.toolkit.onRemoteEvent(() => { if (S.ui.nav === 'controller' && S.ui.ctrlView === 'remote') refreshRemoteStatus(); });
   }
   render();
 })();
