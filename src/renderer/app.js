@@ -260,9 +260,17 @@ function ensureState(s) {
 let S = ensureState(seedState());
 let appInfo = { version: '0.4.0', build: 'toolkit-0.4.0' };
 let remoteOnceToken = ''; // 创建 AI 接入时只显示一次的令牌明文，不存入 S，不参与持久化/导出。
+// 新增 AI 接入表单的草稿：#rmName / #rmApps 的值只在点“生成令牌”时才读，
+// 中途若有任何原因触发重渲染，草稿能把已输入的字恢复回来，不会丢字。
+let remoteNameDraft = '';
+let remoteAppsDraft = '';
 let remotePollTimer = null;
 let sysStats = null;
-async function refreshSysStats() { try { if (window.toolkit && window.toolkit.sysStats) sysStats = await window.toolkit.sysStats(); } catch {} if (S.ui.nav === 'controller') render(); }
+// 注意：控制器页每 10 秒刷新一次系统状态，但绝不能在用户正在输入时
+// 整页重渲染——render() 会重建整个 DOM，输入框里的字会被清空、焦点丢失
+// （这就是“名称框输入不了”的根因：#rmName 里刚输的字最多 10 秒就被刷掉）。
+// 所以和 refreshRemoteStatus 一样：焦点在输入框/下拉框上时只更新数据，跳过渲染。
+async function refreshSysStats() { try { if (window.toolkit && window.toolkit.sysStats) sysStats = await window.toolkit.sysStats(); } catch {} if (S.ui.nav === 'controller' && !document.activeElement?.matches('input,textarea,select')) render(); }
 let saveTimer = null;
 function persist() { clearTimeout(saveTimer); saveTimer = setTimeout(() => { if (window.toolkit) window.toolkit.saveState(S); }, 250); }
 function logEvent(text) { S.events.unshift({ t: new Date().toISOString(), text }); if (S.events.length > 120) S.events.length = 120; persist(); }
@@ -456,7 +464,7 @@ changed = true;
 for (const lk of S.locks) { if (lk.holder!== '—' && lk.expiresAt && lk.expiresAt <= now) { logEvent('资源锁自动释放（心跳丢失 90s）：' + lk.name); lk.holder = '—'; lk.expiresAt = 0; changed = true;}}
 if (changed) { persist(); renderIsolationCountdown();}
 }, 1000);
-function renderIsolationCountdown() { if ((S.ui.nav === 'groups' && S.ui.gtab === 'settings' && S.ui.grpView === 'grpIso') || S.ui.nav === 'controller') render();}
+function renderIsolationCountdown() { if (document.activeElement?.matches('input,textarea,select')) return; if ((S.ui.nav === 'groups' && S.ui.gtab === 'settings' && S.ui.grpView === 'grpIso') || S.ui.nav === 'controller') render();}
 
 // ---------- context helpers ----------
 function compressRoomMessages(room) {
@@ -2168,10 +2176,10 @@ function renderRemotePage() {
   ${R.pending.length ? `<div class="card" style="border-color:var(--warn)"><b>待批准的接管请求（${R.pending.length}）</b>${R.pending.map(p => `<div class="row"><div style="flex:1"><b>${esc(p.name)}</b><div class="muted">${esc(p.tool || '连接')} · ${esc(new Date(p.requestedAt).toLocaleString())}</div></div><select class="rm-approve-mins" data-pend="${p.id}" title="本次会话时长">${REMOTE_DURATIONS.map(([v, label]) => `<option value="${v}" ${+R.sessionMinutes === v ? 'selected' : ''}>${label}</option>`).join('')}</select><button class="btn primary" data-rm-approve="${p.id}">批准本次会话</button><button class="btn" data-rm-reject="${p.id}">拒绝</button></div>`).join('')}</div>` : ''}
   <div class="card"><b>进行中的会话（${R.sessions.length}）</b>${R.sessions.map(s => `<div class="row"><div style="flex:1"><b>${esc(s.name)}</b><div class="muted">${remoteScopeName(s)}${s.readOnly ? ' · 只读' : ''} · ${s.noExpiry || !s.expiresAt ? '直到手动断开（无自动到期）' : '到期 ' + esc(new Date(s.expiresAt).toLocaleTimeString()) + ' · ' + remoteRemainingText(s)} · 最近动作 ${esc(s.lastTool || '—')}</div>${s.expiringSoon ? `<div style="color:var(--warn);font-weight:600">⚠ 即将到期（${remoteRemainingText(s)}），可点下方“延长”续上，别让长任务中途断掉</div>` : ''}${s.noExpiry || !s.expiresAt ? '' : `<div style="display:flex;gap:6px;align-items:center;margin-top:6px;flex-wrap:wrap"><span class="muted">延长：</span><select class="rm-ext-mins" data-sid="${s.id}"><option value="30">+30 分钟</option><option value="60">+1 小时</option><option value="240">+4 小时</option><option value="0">改为直到手动断开（高风险）</option></select><button class="mini-btn" data-rm-extend="${s.id}">延长</button></div>`}</div><button class="mini-btn" data-rm-disc="${s.id}">断开</button></div>`).join('') || '<p class="muted">当前没有进行中的接管会话。</p>'}</div>
   <div class="card"><b>新增 AI 接入</b>
-    <label>AI 名称</label><input id="rmName" class="long" placeholder="例如：Muse / 豆包 / ChatGPT">
+    <label>AI 名称</label><input id="rmName" class="long" placeholder="例如：Muse / 豆包 / ChatGPT" value="${esc(remoteNameDraft)}">
     <label>范围</label><select id="rmScope"><option value="toolkit">仅工作台（只能操作 toolkit 窗口、读写应用数据目录）</option><option value="desktop">整台电脑（鼠标键盘、命令、打开应用、读写用户主目录）</option></select>
     <div class="row"><span>只读（只能截图、列目录、读文件）</span><input type="checkbox" id="rmReadOnly"></div>
-    <label>允许打开的应用（整台电脑范围才生效，逗号分隔，如：notepad.exe, calc.exe；留空则不限制）</label><input id="rmApps" class="long" placeholder="notepad.exe, calc.exe">
+    <label>允许打开的应用（整台电脑范围才生效，逗号分隔，如：notepad.exe, calc.exe；留空则不限制）</label><input id="rmApps" class="long" placeholder="notepad.exe, calc.exe" value="${esc(remoteAppsDraft)}">
     <label>授权有效期</label><select id="rmExp"><option value="7">7 天</option><option value="30" selected>30 天</option><option value="90">90 天</option><option value="0">永不过期</option></select>
     <button class="btn primary" id="rmAdd">生成令牌并新增</button>
     <div id="rmOnceBox">${remoteOnceToken ? `<div class="card" style="border-color:var(--warn)"><b>令牌（只显示这一次，关闭后无法再查看，丢了请撤销重建）</b><div class="token-box">${esc(remoteOnceToken)}</div><button class="btn" id="rmCopyTok">复制令牌</button> <button class="btn" id="rmCloseTok">我已保存，关闭</button></div>` : ''}</div></div>
@@ -2226,12 +2234,16 @@ function bindRemotePage(el) {
   }));
   el.querySelectorAll('[data-rm-reject]').forEach(b => b.addEventListener('click', async () => { await window.toolkit.remoteRejectSession(b.dataset.rmReject); refreshRemoteStatus(); }));
   el.querySelectorAll('[data-rm-disc]').forEach(b => b.addEventListener('click', async () => { await window.toolkit.remoteDisconnectSession(b.dataset.rmDisc); refreshRemoteStatus(); }));
+  // 草稿随打随存：重渲染后输入框用草稿恢复，字不会丢。
+  el.querySelector('#rmName')?.addEventListener('input', e => { remoteNameDraft = e.target.value; });
+  el.querySelector('#rmApps')?.addEventListener('input', e => { remoteAppsDraft = e.target.value; });
   el.querySelector('#rmAdd')?.addEventListener('click', async () => {
     const name = el.querySelector('#rmName').value.trim();
     if (!name) { toast('请先填写 AI 名称', 'warning'); return; }
     const days = +el.querySelector('#rmExp').value;
     const r = await window.toolkit.remoteCreateClient({ name, scope: el.querySelector('#rmScope').value, readOnly: el.querySelector('#rmReadOnly').checked, allowedApps: el.querySelector('#rmApps').value.trim(), expiresAt: days ? Date.now() + days * 86400000 : 0 });
     if (!r || !r.token) { toast('新增失败：' + ((r && r.error) || ''), 'error'); return; }
+    remoteNameDraft = ''; remoteAppsDraft = '';
     remoteOnceToken = r.token;
     if (r.client) R.clients = [...R.clients.filter(c => c.id !== r.client.id), r.client];
     persist(); render(); toast('已新增 AI 接入，令牌只显示一次', 'success');
