@@ -84,6 +84,7 @@
 <div id="memoOv" class="overlay hidden"><div class="modal"><h2>全局记忆库</h2><div id="memoList"></div><label>新增记忆</label><textarea id="memoText" class="long"></textarea><div style="display:flex;gap:6px"><input id="memoTag" class="long" placeholder="标签"><select id="memoScope"><option>全局</option><option>本群</option><option>个人</option></select><button class="btn primary" id="memoAdd">添加记忆</button><button class="btn" id="memoClose">关闭</button></div></div></div>
 <div id="feedbackOv" class="overlay hidden"><div class="modal"><h2>提交反馈</h2><label>类型</label><select id="fbType"><option>问题标注</option><option>功能建议</option><option>体验吐槽</option></select><label>页面 / 模块</label><input id="fbPage" class="long" placeholder="如：群聊 / 熔断与转移"><label>描述</label><textarea id="fbDesc" class="long"></textarea><div style="display:flex;gap:8px;margin-top:10px"><button class="btn primary" id="fbSubmit">提交到反馈收件箱</button><button class="btn" id="fbClose">取消</button></div></div></div>
 <div id="lockOv" class="overlay hidden"><div class="modal lock-box"><h2>已锁屏</h2><p id="lockMsg" class="muted">输入 4 位 PIN 解锁</p><input id="lockInput" type="password" maxlength="4" placeholder="••••" inputmode="numeric"><button class="btn primary" id="lockUnlock">解锁</button></div></div>
+<script src="tauri-bridge.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
