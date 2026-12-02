@@ -4,11 +4,10 @@
 // Trojan tunnel on 127.0.0.1:19351 (SOCKS5 + HTTP CONNECT in, trojan
 // over TLS out), exit-IP verification, Windows system-proxy takeover.
 // Credentials live ONLY in pioneer-state.json (main-process file).
-// One deliberate difference from the Electron build: the trojan TLS
-// upstream verifies the node certificate against the system/WebPKI
-// roots instead of blindly accepting any certificate
-// (Electron used rejectUnauthorized:false); a node with an invalid
-// certificate now fails with a real error instead of connecting.
+// Node TLS deliberately accepts any node certificate (NoVerify), the
+// same as the Electron build (rejectUnauthorized:false) — Pioneer
+// nodes use self-signed certificates, so verification would break
+// real nodes; only the Pioneer API itself uses verified HTTPS.
 use crate::util::*;
 use aes::Aes128;
 use base64::Engine as _;
