@@ -32,6 +32,22 @@ lock.version = newV;
 if (lock.packages && lock.packages['']) lock.packages[''].version = newV;
 write('package-lock.json', JSON.stringify(lock, null, 2) + '\n');
 
+// src-tauri/Cargo.toml：包版本（Tauri 内核版本）
+let cargo = read('src-tauri/Cargo.toml');
+cargo = mustReplace('src-tauri/Cargo.toml', cargo, 'version = "' + oldV + '"', 'version = "' + newV + '"');
+write('src-tauri/Cargo.toml', cargo);
+
+// src-tauri/tauri.conf.json：应用版本
+let conf = read('src-tauri/tauri.conf.json');
+conf = mustReplace('src-tauri/tauri.conf.json', conf, '"version":"' + oldV + '"', '"version":"' + newV + '"');
+write('src-tauri/tauri.conf.json', conf);
+
+// src-tauri/src/util.rs：构建标记与版本号常量
+let util = read('src-tauri/src/util.rs');
+util = mustReplace('src-tauri/src/util.rs', util, 'pub const VERSION: &str = "' + oldV + '";', 'pub const VERSION: &str = "' + newV + '";');
+util = mustReplace('src-tauri/src/util.rs', util, 'pub const APP_BUILD: &str = "toolkit-' + oldV + '";', 'pub const APP_BUILD: &str = "toolkit-' + newV + '";');
+write('src-tauri/src/util.rs', util);
+
 // src/main.js：构建标记与 User-Agent
 let main = read('src/main.js');
 main = mustReplace('src/main.js', main, "const APP_BUILD = 'toolkit-" + oldV + "'", "const APP_BUILD = 'toolkit-" + newV + "'");
@@ -58,9 +74,9 @@ write('src/renderer/app.js', app);
 
 // README.md：构建产物文件名 + 发版示例标签
 let readme = read('README.md');
-readme = mustReplace('README.md', readme, 'toolkit Setup ' + oldV + '.exe', 'toolkit Setup ' + newV + '.exe');
-readme = readme.split('git tag v0.2.0').join('git tag v' + newV);
-readme = readme.split('git push origin v0.2.0').join('git push origin v' + newV);
+readme = mustReplace('README.md', readme, 'toolkit_' + oldV + '_x64_portable.exe', 'toolkit_' + newV + '_x64_portable.exe');
+readme = readme.split('git tag v0.5.0').join('git tag v' + newV);
+readme = readme.split('git push origin v0.5.0').join('git push origin v' + newV);
 write('README.md', readme);
 
 // REMOTE.md：标题里的版本
@@ -69,4 +85,4 @@ rmd = mustReplace('REMOTE.md', rmd, '# 远程接管协议（toolkit ' + oldV + '
 write('REMOTE.md', rmd);
 
 console.log('done: ' + oldV + ' → ' + newV);
-console.log('下一步（人工确认后）：git 提交，之后打标签 v' + newV + ' 发 Release，应用内更新会增量拉取。');
+console.log('下一步（人工确认后）：git 提交，之后打标签 v' + newV + ' 发 Release，应用内更新会拉取新版便携版。');
