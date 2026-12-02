@@ -1,4 +1,4 @@
-# 远程接管协议（toolkit 0.4.2，控制器 > 远程接管）
+# 远程接管协议（toolkit 0.5.0，控制器 > 远程接管）
 
 让一个 AI（Muse，或任何别的 AI）通过 toolkit 操作这台 Windows 电脑：
 看屏幕、移动/点击鼠标、输入文字、按键、执行命令、读写文件、打开应用。
@@ -107,7 +107,7 @@ curl.exe -X POST -H "Authorization: Bearer <令牌>" -H "Content-Type: applicati
   `mouse_event` / `SendKeys`）。`仅工作台`范围时还会检查当前前台窗口
   是不是 toolkit，不是就拒绝。
 - Linux：`xdotool`（没有则如实返回 `INPUT_DRIVER_UNAVAILABLE`，不伪造成功）。
-- 截图：Electron `desktopCapturer`（Windows 与 Linux 均真实截图）。
+- 截图：Windows 用 .NET `System.Drawing` 真实截图；Linux 用本机截图工具（无工具时如实返回不可用）。
 
 ## 在电脑上启用（用户操作）
 
