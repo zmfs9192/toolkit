@@ -304,7 +304,7 @@ function createRemote(userDataDir, onEvent) {
     const u = new URL(req.url || '/', 'http://127.0.0.1');
     const p = u.pathname;
     if (req.method === 'GET' && (p === '/' || p === '/v1/status')) {
-      return sendJson(res, 200, { ok: true, service: 'toolkit-remote', version: '0.4.1', enabled: config.enabled, listening: !!server, tools: TOOLS.map(t => t.name) });
+      return sendJson(res, 200, { ok: true, service: 'toolkit-remote', version: '0.4.2', enabled: config.enabled, listening: !!server, tools: TOOLS.map(t => t.name) });
     }
     if (req.method === 'GET' && p === '/v1/tools') {
       const a = authClient(req); if (a.error) return sendJson(res, a.error.status, { ok: false, error: a.error.error });

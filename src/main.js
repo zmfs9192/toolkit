@@ -8,7 +8,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 
-const APP_BUILD = 'toolkit-0.4.1';
+const APP_BUILD = 'toolkit-0.4.2';
 const STATE_FILE = 'toolkit-state.json';
 
 function userDataDir() { return app.getPath('userData'); }
@@ -36,6 +36,7 @@ function saveState(state) {
 
 let win = null;
 let remote = null; // 远程接管 control plane (src/remote.js); created after app ready.
+let pioneer = null; // Pioneer VPN (src/pioneer.js): real login / regions / trojan tunnel.
 function remoteEvent(payload) { try { win?.webContents.send('toolkit:remote-event', payload); } catch {} }
 function createWindow() {
   win = new BrowserWindow({
@@ -59,6 +60,15 @@ app.whenReady().then(async () => {
     remote = createRemote(userDataDir(), remoteEvent);
     if (remote.getConfig().enabled) await remote.start();
   } catch (e) { /* remote unavailable — UI still works */ }
+  // Pioneer VPN: credentials live in pioneer-state.json (main process
+  // only, never in the renderer workspace state). On start, clean up a
+  // system-proxy takeover left behind by a crash — but only if it is
+  // ours (127.0.0.1:19351) and the tunnel is not actually listening.
+  try {
+    pioneer = require('./pioneer');
+    pioneer.init(userDataDir());
+    await pioneer.cleanupStaleSysProxy();
+  } catch (e) { /* pioneer unavailable — UI still works */ }
   createWindow();
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
   // electron-updater is loaded lazily so `electron .` still works before install.
@@ -103,7 +113,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
-app.on('before-quit', () => { try { remote?.stop('应用退出，接管服务已关闭'); } catch {} });
+app.on('before-quit', () => { try { remote?.stop('应用退出，接管服务已关闭'); } catch {} try { pioneer?.stopAllSync(); } catch {} });
 
 // ---- Remote takeover IPC (Controller > 远程接管) ----
 const remoteOrErr = () => remote || null;
@@ -117,6 +127,66 @@ ipcMain.handle('toolkit:remote-disconnect-session', (_e, id) => remoteOrErr() ? 
 ipcMain.handle('toolkit:remote-extend-session', (_e, id, minutes) => remoteOrErr() ? remote.extendSession(id, minutes) : { ok: false, error: '远程接管服务不可用' });
 ipcMain.handle('toolkit:remote-kill-all', () => remoteOrErr() ? remote.killAllSessions('用户一键断开全部会话') : { ok: false, error: '远程接管服务不可用' });
 ipcMain.handle('toolkit:remote-screenshot', async () => remoteOrErr() ? remote.screenshot() : { ok: false, error: '远程接管服务不可用' });
+
+// ---- Pioneer VPN IPC (代理 > Pioneer VPN) ----
+// Credentials never cross this bridge in the clear except the login
+// call itself (username/password go main-process only and are stored
+// in pioneer-state.json, never returned to the renderer).
+const pioneerOrErr = () => pioneer || null;
+ipcMain.handle('toolkit:pioneer-status', async () => pioneerOrErr() ? pioneer.status() : { ok: false, error: 'Pioneer 服务不可用', loggedIn: false, regions: [] });
+ipcMain.handle('toolkit:pioneer-login', async (_e, u, p) => pioneerOrErr() ? pioneer.login(u, p) : { ok: false, error: 'Pioneer 服务不可用' });
+ipcMain.handle('toolkit:pioneer-logout', async (_e, clear) => pioneerOrErr() ? pioneer.logout(!!clear) : { ok: false, error: 'Pioneer 服务不可用' });
+ipcMain.handle('toolkit:pioneer-regions', async () => pioneerOrErr() ? pioneer.fetchRegions() : { ok: false, error: 'Pioneer 服务不可用' });
+ipcMain.handle('toolkit:pioneer-connect', async (_e, id, opts) => pioneerOrErr() ? pioneer.connect(id, opts || {}) : { ok: false, error: 'Pioneer 服务不可用' });
+ipcMain.handle('toolkit:pioneer-disconnect', async () => pioneerOrErr() ? pioneer.disconnect() : { ok: false, error: 'Pioneer 服务不可用' });
+ipcMain.handle('toolkit:pioneer-set-mode', async (_e, mode) => pioneerOrErr() ? pioneer.setMode(mode) : { ok: false, error: 'Pioneer 服务不可用' });
+ipcMain.handle('toolkit:pioneer-trojan-connect', async (_e, host, port, pass, sni) => pioneerOrErr() ? pioneer.trojanConnect(host, port, pass, sni) : { ok: false, error: 'Pioneer 服务不可用' });
+ipcMain.handle('toolkit:pioneer-ip-check', async () => pioneerOrErr() ? pioneer.checkIpPurity() : { ok: false, error: 'Pioneer 服务不可用' });
+ipcMain.handle('toolkit:pioneer-sysproxy', async () => pioneerOrErr() ? pioneer.sysProxyStatus() : { ok: false, error: 'Pioneer 服务不可用' });
+ipcMain.handle('toolkit:pioneer-set-sysproxy', async (_e, enable) => pioneerOrErr() ? pioneer.setSysProxy(!!enable) : { ok: false, error: 'Pioneer 服务不可用' });
+ipcMain.handle('toolkit:pioneer-tcp-probe', async (_e, host, port) => pioneerOrErr() ? pioneer.tcpProbe(host, port) : { ok: false, error: 'Pioneer 服务不可用' });
+ipcMain.handle('toolkit:pioneer-sub-fetch', async (_e, url) => pioneerOrErr() ? pioneer.fetchSubscription(url) : { ok: false, error: 'Pioneer 服务不可用' });
+
+// ---- Real git operations for GitHub 下载管理 ----
+// Allowlist only: clone / pull / status. Clone target is forced under
+// D:\Projects on Windows (~/Projects elsewhere); repo slugs are
+// validated (owner/repo, no shell metacharacters). No fake records:
+// a clone that fails returns the real git error and adds nothing.
+const GIT_SLUG = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+function gitBaseDir() { return process.platform === 'win32' ? 'D:\\Projects' : path.join(os.homedir(), 'Projects'); }
+function gitRun(args, cwd, timeoutMs) {
+  return new Promise((resolve) => {
+    execFile('git', args, { cwd: cwd || undefined, timeout: timeoutMs || 120000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+      const out = String(stdout || '') + String(stderr || '');
+      if (err) return resolve({ ok: false, error: String(err.message || err).slice(0, 500), output: out.slice(0, 2000) });
+      resolve({ ok: true, output: out.slice(0, 4000) });
+    });
+  });
+}
+ipcMain.handle('toolkit:git-clone', async (_e, slug) => {
+  if (!GIT_SLUG.test(String(slug || ''))) return { ok: false, error: '仓库地址格式不对，应为 owner/repo' };
+  const name = slug.split('/')[1];
+  const base = gitBaseDir();
+  const target = path.join(base, name);
+  if (fs.existsSync(target)) return { ok: false, error: '目标目录已存在：' + target + '（请先移走或删除）' };
+  const ver = await gitRun(['--version']);
+  if (!ver.ok) return { ok: false, error: '本机没有安装 git（git --version 失败），请先安装 Git for Windows 再克隆' };
+  try { fs.mkdirSync(base, { recursive: true }); } catch (e) { return { ok: false, error: '无法创建目录 ' + base + '：' + String(e.message || e) }; }
+  const r = await gitRun(['clone', '--depth', '1', 'https://github.com/' + slug + '.git', target]);
+  if (!r.ok) return { ok: false, error: '克隆失败：' + r.error, output: r.output };
+  let sizeMB = 0;
+  try { const du = (d) => { let t = 0; for (const f of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, f.name); if (f.isDirectory()) { if (f.name !== '.git') t += du(p); } else { try { t += fs.statSync(p).size; } catch {} } } return t; }; sizeMB = Math.round(du(target) / 1048576); } catch {}
+  return { ok: true, path: target, sizeMB, output: r.output };
+});
+ipcMain.handle('toolkit:git-pull', async (_e, dir) => {
+  const base = gitBaseDir();
+  const target = path.resolve(String(dir || ''));
+  if (!target.startsWith(path.resolve(base) + path.sep)) return { ok: false, error: '只允许更新 ' + base + ' 下的仓库' };
+  if (!fs.existsSync(path.join(target, '.git'))) return { ok: false, error: '该目录不是 git 仓库：' + target };
+  const r = await gitRun(['-C', target, 'pull', '--ff-only'], undefined, 60000);
+  if (!r.ok) return { ok: false, error: '更新失败：' + r.error, output: r.output };
+  return { ok: true, output: r.output };
+});
 
 ipcMain.handle('toolkit:sys-stats', async () => {
   const snap = () => os.cpus().map(c => { const t = c.times; return { idle: t.idle, total: t.user + t.nice + t.sys + t.idle + t.irq }; });
@@ -145,6 +215,10 @@ ipcMain.handle('toolkit:import-json', async () => {
   return { ok: true, content: fs.readFileSync(r.filePaths[0], 'utf8') };
 });
 ipcMain.handle('toolkit:open-external', (_e, url) => { shell.openExternal(url); return { ok: true }; });
+ipcMain.handle('toolkit:open-path', async (_e, target) => {
+  try { const err = await shell.openPath(String(target || '')); if (err) return { ok: false, error: '打开失败：' + err }; return { ok: true }; }
+  catch (e) { return { ok: false, error: String(e && e.message ? e.message : e) }; }
+});
 ipcMain.handle('toolkit:win-min', () => { win?.minimize(); return { ok: true }; });
 ipcMain.handle('toolkit:win-max', () => { if (!win) return { ok: false }; if (win.isMaximized()) win.unmaximize(); else win.maximize(); return { ok: true }; });
 ipcMain.handle('toolkit:win-close', () => { win?.close(); return { ok: true }; });
@@ -201,7 +275,18 @@ ipcMain.handle('toolkit:llm-cancel', (_e, callId) => { const c = liveCalls.get(c
 // 在需要代理的网络下会直接失败；undici 的 ProxyAgent 会读 HTTPS_PROXY 等
 // 环境变量。无代理环境时仍走全局 fetch。更新检查、GitHub 探活等都走这里。
 let _proxyAgent = null;
+let _tunnelAgent = null;
 function proxyAwareFetch(url, opts) {
+  // Pioneer 隧道已连接时，本应用的出站请求（GitHub、IP 检测等）真实
+  // 走本地隧道 127.0.0.1:19351——这就是“下载走代理”的实际含义；
+  // 隧道没连时才按环境变量代理 / 直连。
+  try {
+    if (pioneer && pioneer.tunnelRunning()) {
+      if (!_tunnelAgent) { const { ProxyAgent } = require('undici'); _tunnelAgent = new ProxyAgent('http://127.0.0.1:19351'); }
+      const { fetch: ufetch } = require('undici');
+      return ufetch(url, { ...(opts || {}), dispatcher: _tunnelAgent });
+    }
+  } catch {}
   const proxy = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy;
   if (!proxy) return fetch(url, opts);
   try {
@@ -216,7 +301,7 @@ async function httpFetch(url, { method, headers, body, timeoutMs } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), Math.max(1000, timeoutMs || 15000));
   try {
-    const res = await proxyAwareFetch(url, { method: method || 'GET', signal: ctrl.signal, headers: { 'User-Agent': 'toolkit/0.4.1', ...(headers || {}) }, body });
+    const res = await proxyAwareFetch(url, { method: method || 'GET', signal: ctrl.signal, headers: { 'User-Agent': 'toolkit/0.4.2', ...(headers || {}) }, body });
     const text = await res.text().catch(() => '');
     return { ok: res.ok, status: res.status, text: text.slice(0, 200000), latencyMs: Date.now() - started };
   } catch (e) { return { ok: false, status: 0, error: String(e && e.name === 'AbortError' ? '请求超时' : (e && e.message ? e.message : e)), latencyMs: Date.now() - started }; }

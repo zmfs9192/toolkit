@@ -178,6 +178,7 @@ function seedState() {
       { v: '0.3.0', t: '2026-12-02', text: '按原型源码逐屏还原：窗口/侧栏/种子数据/各页结构与 CSS token 与原型一致。' },
       { v: '0.4.0', t: '2026-12-02', text: '控制器新增远程接管：本机接管服务（多 AI 令牌 + 逐次批准 + 审计），默认关闭；会话时长可选 15 分钟到 24 小时或直到手动断开（高风险，需二次确认），进行中可延长，到期前 5 分钟提示。' },
       { v: '0.4.1', t: '2026-12-02', text: '修复远程接管名称框输入不了：控制器页 10 秒刷新不再在输入时整页重渲染，名称/应用框随打随存草稿；应用内更新改为直接读仓库 latest.yml，增量（差分）下载，只拉取变化的块；版本号规则：每次更新 +0.01。' },
+      { v: '0.4.2', t: '2026-12-02', text: 'Pioneer VPN 真实化：登录窗口、官方协议登录、服务器列表、Trojan 隧道与出口验证、Windows 系统代理接管；GitHub 周榜/检测/克隆改为真实数据与真实 git 操作；订阅更新、端口探测改为真实请求；嗅探示例记录如实标注' },
     ],
     promptTemplates: [{ id: 'pt1', name: '周报模板', content: '请按“本周完成 / 下周计划 / 风险”三段生成周报。' }],
     imageRecords: [], videoRecords: [],
@@ -261,7 +262,7 @@ function ensureState(s) {
   return s;
 }
 let S = ensureState(seedState());
-let appInfo = { version: '0.4.1', build: 'toolkit-0.4.1' };
+let appInfo = { version: '0.4.2', build: 'toolkit-0.4.2' };
 let remoteOnceToken = ''; // 创建 AI 接入时只显示一次的令牌明文，不存入 S，不参与持久化/导出。
 // 新增 AI 接入表单的草稿：#rmName / #rmApps 的值只在点“生成令牌”时才读，
 // 中途若有任何原因触发重渲染，草稿能把已输入的字恢复回来，不会丢字。
@@ -269,6 +270,17 @@ let remoteNameDraft = '';
 let remoteAppsDraft = '';
 let remotePollTimer = null;
 let sysStats = null;
+// Pioneer VPN 状态（主进程实测，含隧道是否真的在监听）：只在进代理页 /
+// 登录 / 连接 / 断开后刷新；渲染时用它，不用种子里的 proxyNodes 假装在线。
+// 帐号密码、会话令牌、节点密码永远不在这个对象里——主进程只返回公开字段。
+let pioneerStatus = null;
+let sysProxyStatus = null;
+let pioneerBusy = false;
+async function loadPioneer() {
+  try { if (window.toolkit && window.toolkit.pioneerStatus) pioneerStatus = await window.toolkit.pioneerStatus(); } catch { pioneerStatus = null; }
+  try { if (window.toolkit && window.toolkit.pioneerSysProxy) sysProxyStatus = await window.toolkit.pioneerSysProxy(); } catch { sysProxyStatus = null; }
+  return pioneerStatus;
+}
 // 注意：控制器页每 10 秒刷新一次系统状态，但绝不能在用户正在输入时
 // 整页重渲染——render() 会重建整个 DOM，输入框里的字会被清空、焦点丢失
 // （这就是“名称框输入不了”的根因：#rmName 里刚输的字最多 10 秒就被刷掉）。
@@ -335,7 +347,7 @@ async function totpCode(secret, when) {
 function totpRemaining() { return 30 - Math.floor(Date.now() / 1000) % 30; }
 
 // ---------- navigation / top bar ----------
-function navTo(nav) { S.ui.nav = nav; persist(); render();}
+function navTo(nav) { S.ui.nav = nav; persist(); render(); if (nav === 'proxy') loadPioneer().then(() => { if (S.ui.nav === 'proxy') render(); }); }
 document.querySelectorAll('[data-nav]').forEach(b => b.addEventListener('click', () => navTo(b.dataset.nav)));
 // Tabs are rendered inside the middle columns (prototype layout: heading,
 // then tabs); handle them by delegation so re-renders keep working.
@@ -1329,6 +1341,36 @@ function renderIsoPage(el) {
 }
 
 // ---------- GENERIC PANES ----------
+// GitHub 开源周榜 — 真实数据：GitHub Search API，按近 7 天新建仓库的
+// Star 总数排序（API 给不出“本周新增 Star”，所以界面只显示 Star 总数，
+// 不编造周增长）。失败时保留旧榜并如实报错。
+let ghTrendingLoading = false;
+async function loadGhTrending(force) {
+  if (ghTrendingLoading) return;
+  const last = S.ghTrendingAt || 0;
+  if (!force && last && Date.now() - last < 6 * 3600000 && S.ghTrending && S.ghTrending.length) return;
+  ghTrendingLoading = true;
+  try {
+    const d = new Date(Date.now() - 7 * 86400000);
+    const since = d.toISOString().slice(0, 10);
+    const r = await window.toolkit.githubFetch('/search/repositories?q=' + encodeURIComponent('created:>' + since) + '&sort=stars&order=desc&per_page=10');
+    if (!r.ok) { toast('周榜拉取失败：' + (r.error || ('HTTP ' + r.status)), 'error'); return; }
+    const j = JSON.parse(r.text);
+    const items = (j.items || []).map(it => ({ repo: it.full_name, desc: it.description || '', lang: it.language || '', stars: it.stargazers_count >= 1000 ? (it.stargazers_count / 1000).toFixed(1) + 'k' : String(it.stargazers_count), week: 0, created: String(it.created_at || '').slice(0, 10) }));
+    if (items.length) { S.ghTrending = items; S.ghTrendingAt = Date.now(); persist(); if (S.ui.nav === 'github' && S.ui.ghTab === 'trending') render(); }
+  } catch (e) { toast('周榜拉取失败：' + String(e && e.message ? e.message : e), 'error'); }
+  finally { ghTrendingLoading = false; }
+}
+async function ghLatestFor(slug) {
+  // Returns {latest, log} from the real repo: latest Release tag first,
+  // then newest tag, then repo default info. Never invents a version.
+  const rel = await window.toolkit.githubFetch('/repos/' + slug + '/releases/latest');
+  if (rel.ok) { try { const j = JSON.parse(rel.text); return { latest: j.tag_name || '', log: (j.name || '') + (j.body ? ' — ' + String(j.body).slice(0, 120) : ''), relUrl: j.html_url || '', assets: j.assets || [] }; } catch {} }
+  const tags = await window.toolkit.githubFetch('/repos/' + slug + '/tags?per_page=1');
+  if (tags.ok) { try { const j = JSON.parse(tags.text); if (Array.isArray(j) && j[0]) return { latest: j[0].name || '', log: '最新标签', relUrl: '', assets: [] }; } catch {} }
+  return { latest: '', log: '', relUrl: '', assets: [], error: '该仓库没有 Release 也没有标签（HTTP ' + (rel.status || '') + '）' };
+}
+
 function renderGeneric() {
   const el = document.getElementById('genericRight');
   const nav = S.ui.nav;
@@ -1376,7 +1418,13 @@ function renderGeneric() {
         S.settings.pin = n1; persist(); toast('PIN 已修改', 'success');
       });
       right.querySelector('#envGh').addEventListener('click', async () => { const r = await window.toolkit.githubFetch('/repos/zmfs9192/toolkit/releases/latest'); right.querySelector('#envGhOut').textContent = r.ok ? '可达' : '不可达：' + (r.error || ('HTTP ' + r.status)); });
-      right.querySelector('#portProbe').addEventListener('click', () => { right.querySelector('#portOut').textContent = '本机端口探测为本地检查：1080/8080 未占用即为空闲（以系统实际占用为准，需在 Windows 上查看）。'; });
+      right.querySelector('#portProbe').addEventListener('click', async () => {
+        const out = right.querySelector('#portOut'); out.textContent = '正在探测…';
+        const ports = [1080, 19351, 8080, 3000, 8000];
+        const res = [];
+        for (const p of ports) { const r = await window.toolkit.pioneerTcpProbe('127.0.0.1', p); res.push(p + '：' + (r.reachable ? '占用（' + r.latencyMs + 'ms）' : '空闲')); }
+        out.textContent = res.join(' · ') + '（19351 为本应用 Pioneer 隧道端口，连接后才占用）';
+      });
     } else if (setView === 'appearance') {
       right.innerHTML = head('外观') + `<div class="card"><b><span class="desc-name" data-desc="菜单布局、图标大小与界面缩放。">外观</span></b>
       <div class="row"><span class="desc-name" data-desc="左侧菜单的排列方式。">菜单布局</span><select id="setMenu"><option ${S.settings.menuLayout === '默认' ? 'selected' : ''}>默认</option><option ${S.settings.menuLayout === '紧凑' ? 'selected' : ''}>紧凑</option></select></div>
@@ -1568,9 +1616,9 @@ function renderGeneric() {
   } else if (nav === 'proxy') {
     const client = S.ui.proxyClient || null;
     const clients = [
-      { k: 'pioneer', name: 'Pioneer VPN', sub: '代理软件 · Trojan', conn: S.proxyNodes.some(p => p.online) },
-      { k: 'trojan', name: 'Trojan 隧道', sub: '手动配置 · 未连接', conn: false },
-      { k: 'ss', name: 'Shadowsocks 订阅', sub: '订阅节点 · 12 个节点', conn: false },
+      { k: 'pioneer', name: 'Pioneer VPN', sub: '代理软件 · Trojan', conn: !!(pioneerStatus && pioneerStatus.connected) },
+      { k: 'trojan', name: 'Trojan 隧道', sub: '手动配置' + ((pioneerStatus && pioneerStatus.connected) ? ' · 已连接' : ' · 未连接'), conn: !!(pioneerStatus && pioneerStatus.connected) },
+      { k: 'ss', name: 'Shadowsocks 订阅', sub: '订阅节点 · ' + S.proxySubs.reduce((a, x) => a + (x.nodes || 0), 0) + ' 个节点', conn: false },
       { k: 'system', name: '系统代理', sub: '跟随系统设置', conn: false },
     ];
     el.innerHTML = `<div class="cols"><section class="col-mid" id="pxMid"></section><section class="col-right" id="pxRight"></section></div>`;
@@ -1578,40 +1626,148 @@ function renderGeneric() {
     mid.innerHTML = `<div class="pane-head"><button class="collapse-btn" data-collapse-mid title="折叠列表">‹</button><span class="title">代理</span></div>
     <div class="muted" style="margin:6px 2px">选择代理</div>
     ${clients.map(c => `<div class="row" data-px-client="${c.k}" style="cursor:pointer;${client === c.k ? 'background:var(--panel2)' : ''}"><span style="color:${c.conn ? 'var(--ok)' : 'var(--muted)'}">●</span><div style="flex:1"><b>${c.name}</b>${c.conn ? ' <span class="status-pill ok">已连接</span>' : ''}<div class="muted">${c.sub}</div></div><span class="muted">›</span></div>`).join('')}`;
-    mid.querySelectorAll('[data-px-client]').forEach(r => r.addEventListener('click', () => { S.ui.proxyClient = r.dataset.pxClient; persist(); render(); }));
+    mid.querySelectorAll('[data-px-client]').forEach(r => r.addEventListener('click', () => { S.ui.proxyClient = r.dataset.pxClient; persist(); render(); if (r.dataset.pxClient === 'pioneer' || r.dataset.pxClient === 'system') loadPioneer().then(() => { if (S.ui.nav === 'proxy') render(); }); }));
     if (!client) {
       right.innerHTML = `<div class="empty-state"><span class="empty-ic"><svg viewBox="0 0 24 24" width="26" height="26"><path d="M12 3 5 5.6v5.2c0 4.6 3 8 7 9.7 4-1.7 7-5.1 7-9.7V5.6L12 3Z"/></svg></span><h3>还没有进入代理客户端</h3><p class="muted">从左侧选择 Pioneer VPN，进入节点、规则与账号管理。</p><button class="btn" id="pxOpenPioneer">打开 Pioneer VPN</button></div>`;
       right.querySelector('#pxOpenPioneer').addEventListener('click', () => { S.ui.proxyClient = 'pioneer'; persist(); render(); });
     } else if (client === 'pioneer') {
-      right.innerHTML = `<div class="pane-head"><button class="collapse-btn" data-px-back title="返回">‹</button><span class="title">Pioneer VPN</span></div>
-      <p class="muted">节点延迟为上次探测记录；点“探测”会真实请求接口地址测速。</p>
-      ${S.proxyNodes.map((p, i) => `<div class="row"><div style="flex:1"><b>${esc(p.name)}</b> <span class="muted">${esc(p.region)} · ${p.latencyMs ?? '—'}ms · 风险 ${p.risk}</span><div class="muted">协议 ${esc(p.protocol)} · 本地端口 ${p.port} · 今日流量 ${esc(p.traffic)} · 连接时长 ${esc(p.connTime)}</div></div><button class="mini-btn" data-probe-node="${i}">探测</button><button class="mini-btn" data-tog-proxy="${i}">${p.online ? '下线' : '上线'}</button><button class="mini-btn" data-del-proxy="${i}">删除</button></div>`).join('')}
-      <h3>新增节点</h3><div style="display:flex;gap:6px"><input id="pxName" class="long" placeholder="节点名称"><input id="pxRegion" class="long" placeholder="地区"><button class="btn" id="pxAdd">添加节点</button></div>
-      <h3>分流规则</h3>${(S.proxyRules || []).map((r, i) => `<div class="row"><input class="long" data-px-rule="${i}" value="${esc(r.pattern)}"><select data-px-rule-act="${i}">${['直连', '走代理', '拦截'].map(a => `<option ${r.action === a ? 'selected' : ''}>${a}</option>`).join('')}</select><button class="mini-btn" data-px-rule-del="${i}">删除</button></div>`).join('') || '<p class="muted">暂无分流规则</p>'}<div style="display:flex;gap:6px"><input id="pxRulePat" class="long" placeholder="域名，如 *.example.com"><select id="pxRuleAct"><option>直连</option><option>走代理</option><option>拦截</option></select><button class="btn" id="pxRuleAdd">新增规则</button></div>
-      <h3>IP 纯净度检测</h3><button class="btn" id="ipCheck">检测当前出口 IP</button><div id="ipResult" class="muted"></div>`;
+      // Pioneer VPN — 真实登录窗口 + 真实服务器列表 + 真实连接。
+      // 帐号密码只发给主进程（存本机 pioneer-state.json），界面永不回显密码与令牌；
+      // “已连接”只认主进程实测：本地隧道 127.0.0.1:19351 真在监听且出口 IP 已验证。
+      const pz = pioneerStatus || {};
+      const pzRegions = Array.isArray(pz.regions) ? pz.regions : [];
+      const pzNode = pz.node || null;
+      const pzLog = (pz.logs || []).slice(0, 12);
+      right.innerHTML = `<div class="pane-head"><button class="collapse-btn" data-px-back title="返回">‹</button><span class="title">Pioneer VPN</span>${pz.connected ? '<span class="status-pill ok">已连接</span>' : (pz.loggedIn ? '<span class="status-pill warn">已登录 · 未连接</span>' : '<span class="status-pill warn">未登录</span>')}</div>
+      ${pz.liveError ? `<p class="muted">上次存活检查：${esc(pz.liveError)}</p>` : ''}
+      ${!pz.loggedIn ? `<div class="card"><b>Pioneer 登录</b><p class="muted">用你自己的 Pioneer 帐号（邮箱）登录，服务器列表与节点都从 Pioneer 官方接口实时拉取；密码只存本机，不随工作区导出。</p>
+        <label>帐号（邮箱）</label><input id="pzUser" class="long" placeholder="如：you@example.com" autocomplete="off">
+        <label>密码</label><input id="pzPass" type="password" class="long" placeholder="Pioneer 帐号密码" autocomplete="off">
+        <div style="display:flex;gap:6px;margin-top:8px"><button class="btn primary" id="pzLogin">登录 Pioneer</button></div>
+        <div id="pzLoginMsg" class="muted"></div></div>`
+      : `<div class="card"><div class="row"><span>帐号</span><b>${esc(pz.account || pz.username || '')}</b></div>
+        ${pz.accountType ? `<div class="row"><span>套餐</span><b>${esc(pz.accountType)}</b></div>` : ''}
+        ${pz.dueTime ? `<div class="row"><span>到期</span><b>${esc(pz.dueTime)}</b></div>` : ''}
+        <div class="row"><span>密码</span><b>${pz.hasPassword ? '已保存（本机）' : '未保存'}</b></div>
+        <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap"><button class="btn" id="pzRegions">刷新服务器列表</button><button class="btn" id="pzLogout">退出登录</button><button class="btn danger" id="pzLogoutClear">退出并清除帐号</button></div></div>
+      <div class="card"><b>连接状态</b>
+        <div class="row"><span>本地隧道</span><b>${pz.tunnelRunning ? '运行中 · 127.0.0.1:' + (pz.localPort || 19351) + '（SOCKS5 / HTTP CONNECT）' : '未运行'}</b></div>
+        <div class="row"><span>当前节点</span><b>${pzNode ? esc((pzNode.name || '') + ' · ' + (pzNode.host || '') + (pzNode.port ? ':' + pzNode.port : '') + (pzNode.protocol ? ' · ' + pzNode.protocol : '')) : (pz.selectedName ? esc(pz.selectedName) : '未选择')}</b></div>
+        ${pzNode && pzNode.ips && pzNode.ips.length ? `<div class="row"><span>节点 IP</span><b>${esc(pzNode.ips.join(', '))}</b></div>` : ''}
+        <div class="row"><span>出口 IP（经隧道实测）</span><b>${pz.connected ? esc(pz.exitIp || '验证中…') + (pz.exitCountry ? ' · ' + esc(pz.exitCountry) + (pz.exitCity ? ' ' + esc(pz.exitCity) : '') : '') : '—'}</b></div>
+        ${pz.nodeError ? `<div class="row"><span>上次失败</span><b style="color:var(--err)">${esc(pz.nodeError)}</b></div>` : ''}
+        <div class="row"><span>代理模式</span><span><button class="mini-btn ${pz.proxyMode !== 'local' ? 'active' : ''}" id="pzModeGlobal">全局（接管 Windows 系统代理）</button> <button class="mini-btn ${pz.proxyMode === 'local' ? 'active' : ''}" id="pzModeLocal">仅本地代理（不改系统代理）</button></span></div>
+        <p class="muted">全局模式：连接后把 Windows 系统代理指到本地隧道，断开或退出时按接管前的值恢复；仅本地代理：只在本应用内（GitHub、IP 检测等出站请求）走隧道。</p>
+        <div style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn" id="pzRefresh">刷新状态</button>${pz.connected ? '<button class="btn danger" id="pzDisconnect">断开连接</button>' : ''}</div></div>
+      <div class="card"><b>服务器列表${pz.regionsAt ? ' · ' + esc(new Date(pz.regionsAt).toLocaleString()) : ''}</b><p class="muted">点一个地区就真实请求 Pioneer /api/connect 分配节点并建立 Trojan 隧道；非 Trojan 节点会如实提示不支持，不会假装连上。</p>
+        ${pzRegions.length ? pzRegions.map(r => `<div class="row"><div style="flex:1"><b>${esc(r.name)}</b><span class="muted"> · 地区 ID ${r.id}</span></div>${pz.selectedId === r.id ? '<span class="status-pill ok">当前</span>' : ''}<button class="mini-btn primary" data-pz-connect="${r.id}">连接</button></div>`).join('') : '<p class="muted">还没有服务器列表，点“刷新服务器列表”从 Pioneer 拉取。</p>'}</div>`}
+      <h3>IP 纯净度检测</h3><button class="btn" id="ipCheck">检测当前出口 IP</button><div id="ipResult" class="muted">${pz.purity ? '上次：' + esc(pz.purity.ip || pz.exitIp || '') + ' · ' + pz.purity.score + ' 分（' + esc(pz.purity.grade) + '）· ' + esc((pz.purity.reasons || []).join('；')) : ''}</div>
+      <p class="muted">纯净度是本机启发式评分（机房 ASN、出口国家与所选地区是否一致等），不是商业数据库。</p>
+      <h3>分流规则（本地记录）</h3>${(S.proxyRules || []).map((r, i) => `<div class="row"><input class="long" data-px-rule="${i}" value="${esc(r.pattern)}"><select data-px-rule-act="${i}">${['直连', '走代理', '拦截'].map(a => `<option ${r.action === a ? 'selected' : ''}>${a}</option>`).join('')}</select><button class="mini-btn" data-px-rule-del="${i}">删除</button></div>`).join('') || '<p class="muted">暂无分流规则</p>'}<div style="display:flex;gap:6px"><input id="pxRulePat" class="long" placeholder="域名，如 *.example.com"><select id="pxRuleAct"><option>直连</option><option>走代理</option><option>拦截</option></select><button class="btn" id="pxRuleAdd">新增规则</button></div>
+      <h3>连接日志（真实事件）</h3>${pzLog.length ? pzLog.map(l => `<div class="sub">${esc(new Date(l.at).toLocaleString())} ${esc(l.text)}</div>`).join('') : '<p class="muted">暂无连接日志。</p>'}
+      <h3>本地节点记录（未验证）</h3><p class="muted">下面是原型留下的本地节点记录，没有服务器地址，无法探测、也从未真正连接过；真实节点请用上面登录后的服务器列表。</p>
+      ${S.proxyNodes.map((p, i) => `<div class="row"><div style="flex:1"><b>${esc(p.name)}</b> <span class="muted">${esc(p.region)} · 未验证</span><div class="muted">协议 ${esc(p.protocol)} · 无服务器地址 · 本地记录</div></div><button class="mini-btn" data-del-proxy="${i}">删除</button></div>`).join('')}`;
       right.querySelectorAll('[data-px-rule]').forEach(inp => inp.addEventListener('change', () => { S.proxyRules[+inp.dataset.pxRule].pattern = inp.value; persist(); }));
       right.querySelectorAll('[data-px-rule-act]').forEach(s => s.addEventListener('change', () => { S.proxyRules[+s.dataset.pxRuleAct].action = s.value; persist(); }));
       right.querySelectorAll('[data-px-rule-del]').forEach(b => b.addEventListener('click', () => { S.proxyRules.splice(+b.dataset.pxRuleDel, 1); persist(); render(); }));
       right.querySelector('#pxRuleAdd').addEventListener('click', () => { const p = right.querySelector('#pxRulePat').value.trim(); if (!p) return; S.proxyRules.push({ pattern: p, action: right.querySelector('#pxRuleAct').value }); persist(); render(); });
-      right.querySelectorAll('[data-probe-node]').forEach(b => b.addEventListener('click', async () => { const p = S.proxyNodes[+b.dataset.probeNode]; const r = await window.toolkit.probeEndpoint({ endpoint: 'https://api.deepseek.com/v1' }); p.latencyMs = r.latencyMs; persist(); render(); toast(p.name + ' 探测：' + r.latencyMs + 'ms（' + (r.ok ? '可达' : 'HTTP ' + r.status) + '）'); }));
-      right.querySelectorAll('[data-tog-proxy]').forEach(b => b.addEventListener('click', () => { const p = S.proxyNodes[+b.dataset.togProxy]; p.online = !p.online; persist(); render(); }));
       right.querySelectorAll('[data-del-proxy]').forEach(b => b.addEventListener('click', () => { S.proxyNodes.splice(+b.dataset.delProxy, 1); persist(); render(); }));
-      right.querySelector('#pxAdd').addEventListener('click', () => { const n = right.querySelector('#pxName').value.trim(); if (!n) return; S.proxyNodes.push({ id: uid('p'), name: n, region: right.querySelector('#pxRegion').value.trim() || '未指定', latencyMs: null, risk: 20, protocol: 'Trojan', port: 1080, traffic: '0 MB', connTime: '0 分钟', online: true }); persist(); render(); });
-      right.querySelector('#ipCheck').addEventListener('click', async () => { const box = right.querySelector('#ipResult'); box.textContent = '正在检测…'; const r = await window.toolkit.httpGet('http://ip-api.com/json/'); if (r.ok) { try { const j = JSON.parse(r.text); box.textContent = '出口 IP：' + j.query + ' · ' + j.country + ' ' + j.city + ' · ISP ' + j.isp; } catch { box.textContent = '检测返回异常：' + r.text.slice(0, 200); } } else box.textContent = '检测失败：' + (r.error || ('HTTP ' + r.status)); });
+      const pzRun = async (fn) => { if (pioneerBusy) { toast('Pioneer 正在处理上一项操作，请稍候', 'warning'); return; } pioneerBusy = true; try { await fn(); } finally { pioneerBusy = false; } };
+      const pzLoginBtn = right.querySelector('#pzLogin');
+      if (pzLoginBtn) pzLoginBtn.addEventListener('click', () => pzRun(async () => {
+        const u = right.querySelector('#pzUser').value.trim(), pw = right.querySelector('#pzPass').value;
+        const msg = right.querySelector('#pzLoginMsg'); msg.textContent = '正在向 Pioneer 服务器登录…';
+        const r = await window.toolkit.pioneerLogin(u, pw);
+        if (!r.ok) { msg.textContent = '登录失败：' + r.error; toast('Pioneer 登录失败：' + r.error, 'error'); return; }
+        toast('Pioneer 登录成功：' + (r.account || u), 'success');
+        await loadPioneer(); const rg = await window.toolkit.pioneerRegions();
+        if (!rg.ok) toast('服务器列表拉取失败：' + rg.error, 'error');
+        await loadPioneer(); render();
+      }));
+      const pzReg = right.querySelector('#pzRegions');
+      if (pzReg) pzReg.addEventListener('click', () => pzRun(async () => {
+        toast('正在从 Pioneer 拉取服务器列表…'); const r = await window.toolkit.pioneerRegions();
+        if (!r.ok) { toast('拉取失败：' + r.error, 'error'); return; }
+        await loadPioneer(); render(); toast('服务器列表已更新：共 ' + (r.regions || []).length + ' 个地区', 'success');
+      }));
+      const pzOut = right.querySelector('#pzLogout');
+      if (pzOut) pzOut.addEventListener('click', () => pzRun(async () => { await window.toolkit.pioneerLogout(false); await loadPioneer(); render(); toast('已退出 Pioneer 登录（帐号密码仍保存在本机）'); }));
+      const pzOutC = right.querySelector('#pzLogoutClear');
+      if (pzOutC) pzOutC.addEventListener('click', () => pzRun(async () => { if (!confirm('退出登录并清除本机保存的 Pioneer 帐号密码？')) return; await window.toolkit.pioneerLogout(true); await loadPioneer(); render(); }));
+      const pzRef = right.querySelector('#pzRefresh');
+      if (pzRef) pzRef.addEventListener('click', async () => { await loadPioneer(); render(); });
+      const pzDis = right.querySelector('#pzDisconnect');
+      if (pzDis) pzDis.addEventListener('click', () => pzRun(async () => { await window.toolkit.pioneerDisconnect(); await loadPioneer(); render(); toast('已断开 Pioneer，系统代理已恢复'); }));
+      const pzMG = right.querySelector('#pzModeGlobal');
+      if (pzMG) pzMG.addEventListener('click', async () => { await window.toolkit.pioneerSetMode('global'); await loadPioneer(); render(); });
+      const pzML = right.querySelector('#pzModeLocal');
+      if (pzML) pzML.addEventListener('click', async () => { await window.toolkit.pioneerSetMode('local'); await loadPioneer(); render(); });
+      right.querySelectorAll('[data-pz-connect]').forEach(b => b.addEventListener('click', () => pzRun(async () => {
+        const id = +b.dataset.pzConnect; toast('正在向 Pioneer 请求该地区节点并建立隧道…（最长约 30 秒）');
+        const r = await window.toolkit.pioneerConnect(id, { mode: (pioneerStatus && pioneerStatus.proxyMode) || 'global' });
+        await loadPioneer(); render();
+        if (!r.ok) { toast('连接失败：' + r.error, 'error'); return; }
+        toast('已连接，出口 IP：' + (r.exitIp || ''), 'success');
+      })));
+      right.querySelector('#ipCheck').addEventListener('click', async () => { const box = right.querySelector('#ipResult'); box.textContent = '正在检测…'; const r = await window.toolkit.pioneerIpCheck(); if (!r.ok) { box.textContent = '检测失败：' + r.error; return; } box.textContent = '出口 IP：' + r.ip + ' · ' + r.score + ' 分（' + r.grade + '）' + (r.viaTunnel ? ' · 经 Pioneer 隧道' : ' · 直连（未走隧道）') + ' · ' + (r.reasons || []).join('；'); await loadPioneer(); });
     } else if (client === 'trojan') {
-      right.innerHTML = `<div class="pane-head"><button class="collapse-btn" data-px-back title="返回">‹</button><span class="title">Trojan 隧道</span></div>
-      <div class="card"><b>手动配置</b><p class="muted">Trojan 协议隧道：手动填写服务器地址、端口与密码后连接。</p><label>服务器地址</label><input id="tjHost" class="long" placeholder="如：example.com"><label>端口</label><input id="tjPort" class="long" placeholder="443"><label>密码</label><input id="tjPass" type="password" class="long"><button class="btn primary" id="tjConnect">连接</button> <span class="muted">当前：未连接</span></div>`;
-      right.querySelector('#tjConnect').addEventListener('click', () => { const h = right.querySelector('#tjHost').value.trim(); if (!h) { toast('请填写服务器地址', 'warning'); return; } toast('Trojan 隧道配置已保存（本机记录，实际连接需在系统代理软件中完成）', 'success'); });
+      const pz2 = pioneerStatus || {};
+      right.innerHTML = `<div class="pane-head"><button class="collapse-btn" data-px-back title="返回">‹</button><span class="title">Trojan 隧道</span>${pz2.connected ? '<span class="status-pill ok">已连接</span>' : ''}</div>
+      <div class="card"><b>手动配置</b><p class="muted">Trojan 协议隧道：填写服务器地址、端口与密码后，本应用在 127.0.0.1:19351 起真实本地代理（SOCKS5 / HTTP CONNECT），经 TLS 连到该节点；连接成功后会经隧道实测出口 IP，失败会如实报原因，不会假装连上。</p>
+      <label>服务器地址</label><input id="tjHost" class="long" placeholder="如：example.com"><label>端口</label><input id="tjPort" class="long" placeholder="443"><label>密码</label><input id="tjPass" type="password" class="long"><label>SNI（可选）</label><input id="tjSni" class="long" placeholder="留空则用服务器地址"><div style="display:flex;gap:6px;margin-top:8px"><button class="btn primary" id="tjConnect">连接</button>${pz2.connected ? '<button class="btn danger" id="tjDisconnect">断开</button>' : ''}</div><div id="tjMsg" class="muted">${pz2.connected ? '当前已连接，出口 IP：' + esc(pz2.exitIp || '') : '当前：未连接'}</div></div>`;
+      right.querySelector('#tjConnect').addEventListener('click', async () => {
+        const h = right.querySelector('#tjHost').value.trim(), pt = +right.querySelector('#tjPort').value.trim(), pw = right.querySelector('#tjPass').value, sni = right.querySelector('#tjSni').value.trim();
+        const msg = right.querySelector('#tjMsg');
+        if (!h || !pt || !pw) { toast('请填写服务器地址、端口与密码', 'warning'); return; }
+        msg.textContent = '正在建立 Trojan 隧道…';
+        const r = await window.toolkit.pioneerTrojanConnect(h, pt, pw, sni);
+        await loadPioneer(); render();
+        if (!r.ok) { toast('Trojan 连接失败：' + r.error, 'error'); return; }
+        toast('Trojan 已连接，出口 IP：' + (r.exitIp || ''), 'success');
+      });
+      const tjDis = right.querySelector('#tjDisconnect');
+      if (tjDis) tjDis.addEventListener('click', async () => { await window.toolkit.pioneerDisconnect(); await loadPioneer(); render(); });
     } else if (client === 'ss') {
       right.innerHTML = `<div class="pane-head"><button class="collapse-btn" data-px-back title="返回">‹</button><span class="title">Shadowsocks 订阅</span></div>
-      <div class="card"><b>订阅</b>${S.proxySubs.map((s, i) => `<div class="row"><b>${esc(s.name)}</b><span class="muted">${esc(s.kind)} · ${s.nodes} 节点 · ${esc(s.updated || '未更新')}</span><button class="mini-btn" data-sub-upd="${i}">更新</button><button class="mini-btn" data-sub-del="${i}">删除</button></div>`).join('')}
-      <div style="display:flex;gap:6px"><input id="subUrl" class="long" placeholder="订阅 URL 或 vmess/trojan/ss 链接"><button class="btn" id="subAdd">添加订阅</button></div></div>`;
-      right.querySelectorAll('[data-sub-upd]').forEach(b => b.addEventListener('click', () => { const s = S.proxySubs[+b.dataset.subUpd]; s.updated = new Date().toLocaleString(); persist(); render(); toast(s.name + ' 已更新（本地记录）'); }));
+      <div class="card"><b>订阅</b><p class="muted">点“更新”会真实请求订阅地址，解析其中的 ss / trojan / vmess / vless 链接并计数；地址打不开或没有节点会如实报错，不会只改个时间。</p>
+      ${S.proxySubs.map((s2, i) => `<div class="row" style="align-items:flex-start"><div style="flex:1"><b>${esc(s2.name)}</b><div class="muted">${esc(s2.kind)} · ${s2.nodes || 0} 个节点 · ${esc(s2.updated || '未更新')}${s2.url ? '<br>' + esc(s2.url) : ''}${s2.error ? '<br><span style="color:var(--err)">' + esc(s2.error) + '</span>' : ''}</div></div><button class="mini-btn" data-sub-upd="${i}">更新</button><button class="mini-btn" data-sub-del="${i}">删除</button></div>`).join('')}
+      <div style="display:flex;gap:6px;flex-wrap:wrap"><input id="subUrl" class="long" placeholder="订阅 URL（http:// 或 https://）或一条 ss/trojan/vmess 链接"><button class="btn" id="subAdd">添加订阅</button></div></div>`;
+      right.querySelectorAll('[data-sub-upd]').forEach(b => b.addEventListener('click', async () => {
+        const sub = S.proxySubs[+b.dataset.subUpd];
+        if (!sub.url || !/^https?:\/\//i.test(sub.url)) { toast('该订阅没有可请求的 URL（只有一条节点链接或本地记录），请重新添加订阅地址', 'warning'); return; }
+        toast('正在拉取订阅…');
+        const r = await window.toolkit.pioneerSubFetch(sub.url);
+        if (!r.ok) { sub.error = r.error; persist(); render(); toast('订阅更新失败：' + r.error, 'error'); return; }
+        sub.nodes = r.count; sub.updated = new Date().toLocaleString(); sub.error = '';
+        sub.nodeNames = (r.nodes || []).slice(0, 5).map(n => n.name);
+        persist(); render(); toast(sub.name + ' 已更新：' + r.count + ' 个节点', 'success');
+      }));
       right.querySelectorAll('[data-sub-del]').forEach(b => b.addEventListener('click', () => { S.proxySubs.splice(+b.dataset.subDel, 1); persist(); render(); }));
-      right.querySelector('#subAdd').addEventListener('click', () => { const u = right.querySelector('#subUrl').value.trim(); if (!u) return; const kind = u.startsWith('vmess') ? 'vmess' : u.startsWith('trojan') ? 'trojan' : u.startsWith('ss://') ? 'ss' : '订阅'; S.proxySubs.push({ id: uid('sub'), name: '订阅·' + kind, kind, url: u, nodes: 0, updated: '' }); persist(); render(); });
+      right.querySelector('#subAdd').addEventListener('click', async () => {
+        const u = right.querySelector('#subUrl').value.trim(); if (!u) return;
+        if (/^(ss|trojan|vmess|vless):\/\//i.test(u)) { S.proxySubs.push({ id: uid('sub'), name: '单节点·' + u.split('://')[0], kind: u.split('://')[0], url: u, nodes: 1, updated: new Date().toLocaleString() }); persist(); render(); toast('已添加一条节点链接（本地记录，未验证连通）'); return; }
+        if (!/^https?:\/\//i.test(u)) { toast('请填写订阅 URL（http:// 或 https://）或一条节点链接', 'warning'); return; }
+        toast('正在拉取订阅…');
+        const r = await window.toolkit.pioneerSubFetch(u);
+        if (!r.ok) { toast('订阅拉取失败：' + r.error, 'error'); return; }
+        S.proxySubs.push({ id: uid('sub'), name: '订阅·' + new URL(u).hostname, kind: '订阅', url: u, nodes: r.count, updated: new Date().toLocaleString(), nodeNames: (r.nodes || []).slice(0, 5).map(n => n.name) });
+        persist(); render(); toast('订阅已添加：' + r.count + ' 个节点', 'success');
+      });
     } else {
+      const sp = sysProxyStatus || {};
+      const pz3 = pioneerStatus || {};
       right.innerHTML = `<div class="pane-head"><button class="collapse-btn" data-px-back title="返回">‹</button><span class="title">系统代理</span></div>
-      <div class="card"><b>跟随系统设置</b><p class="muted">本应用的出站请求跟随 Windows 系统代理设置，不单独配置节点。</p><div class="row"><span>跟随系统代理</span><button class="switch ${(S.proxyFollowSystem !== false) ? 'on' : ''}" id="pxSys"></button></div></div>`;
+      <div class="card"><b>Windows 系统代理（真实读取）</b>
+      ${sp.supported === false ? '<p class="muted">系统代理读写只支持 Windows，本机为 ' + esc(sp.platform || '') + '，无法接管。</p>' : `<div class="row"><span>代理开关</span><b>${sp.enable ? '已开启' : '未开启'}</b></div><div class="row"><span>代理服务器</span><b>${esc(sp.server || '—')}</b></div><div class="row"><span>是否本应用的隧道</span><b>${sp.isOurs ? '是（127.0.0.1:19351）' : '否'}</b></div>`}
+      <p class="muted">本应用的出站请求${S.proxyFollowSystem !== false ? '跟随' : '不跟随'} Windows 系统代理设置。Pioneer 全局模式连接后，系统代理会被指到本地隧道，断开时恢复接管前的值。</p>
+      <div style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn" id="pxSysRefresh">重新读取</button>${pz3.tunnelRunning ? '<button class="btn primary" id="pxSysToTunnel">指到 Pioneer 隧道</button>' : ''}${sp.isOurs ? '<button class="btn danger" id="pxSysRestore">恢复接管前的代理</button>' : ''}</div>
+      <div id="pxSysMsg" class="muted"></div></div>
+      <div class="card"><div class="row"><span>本应用出站请求跟随系统代理</span><button class="switch ${(S.proxyFollowSystem !== false) ? 'on' : ''}" id="pxSys"></button></div></div>`;
+      right.querySelector('#pxSysRefresh').addEventListener('click', async () => { await loadPioneer(); render(); });
+      const toTun = right.querySelector('#pxSysToTunnel');
+      if (toTun) toTun.addEventListener('click', async () => { const msg = right.querySelector('#pxSysMsg'); msg.textContent = '正在设置系统代理…'; const r = await window.toolkit.pioneerSetSysProxy(true); await loadPioneer(); render(); if (!r.ok) toast('设置失败：' + r.error, 'error'); else toast('系统代理已指到 Pioneer 隧道', 'success'); });
+      const rst = right.querySelector('#pxSysRestore');
+      if (rst) rst.addEventListener('click', async () => { await window.toolkit.pioneerSetSysProxy(false); await loadPioneer(); render(); toast('系统代理已恢复'); });
       right.querySelector('#pxSys').addEventListener('click', () => { S.proxyFollowSystem = S.proxyFollowSystem === false; persist(); render(); });
     }
     right.querySelectorAll('[data-px-back]').forEach(b => b.addEventListener('click', () => { S.ui.proxyClient = null; persist(); render(); }));
@@ -1822,31 +1978,33 @@ function renderGeneric() {
     const mid = el.querySelector('#ghMid'), right = el.querySelector('#ghRight');
     mid.innerHTML = `<div class="pane-head"><button class="collapse-btn" data-collapse-mid title="折叠列表">‹</button><span class="title">GitHub</span></div>
     ${ghTabs.map(([k, n]) => `<button class="side-item ctl-tab ${tab === k ? 'active' : ''}" data-ght="${k}">${n === '下载管理' ? '<svg viewBox="0 0 24 24" width="14" height="14"><path d="M12 3v12M6 11l6 6 6-6M4 21h16"/></svg>' : n === '更新检测' ? '<svg viewBox="0 0 24 24" width="14" height="14"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v5h-5"/></svg>' : n === '开源周榜' || n === '收藏仓库' ? '<svg viewBox="0 0 24 24" width="14" height="14"><path d="m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9L12 3Z"/></svg>' : '<svg viewBox="0 0 24 24" width="14" height="14"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1"/></svg>'}${n}${k === 'updates' && updatable.length ? `<span class="bdg">${updatable.length}</span>` : ''}${k === 'favorites' && S.ghFavorites.length ? `<span class="bdg">${S.ghFavorites.length}</span>` : ''}</button>`).join('')}
-    <div class="safe-card"><div class="row" style="border-top:0"><span><b>下载走代理</b></span></div><div class="muted">GitHub 拉取与 Release 下载经 Pioneer VPN（1080 端口）加速，直连失败自动重试 3 次。</div></div>`;
+    <div class="safe-card"><div class="row" style="border-top:0"><span><b>下载走代理</b></span></div><div class="muted">Pioneer 隧道已连接时，本应用的出站请求走本地隧道 127.0.0.1:19351；未连接时直连。</div></div>`;
     mid.querySelectorAll('[data-ght]').forEach(b => b.addEventListener('click', () => { S.ui.ghTab = b.dataset.ght; persist(); render(); }));
     const rowHtml = (it) => { const i = S.ghItems.indexOf(it); const up = it.local !== it.latest; return `<div class="row" style="align-items:flex-start"><div style="flex:1"><b>${esc(it.name)}</b><div class="muted">${esc(it.repo)} · ${esc(it.kind)} · ${esc(it.when)}</div></div><div style="flex:0 0 auto;text-align:right"><span style="font-size:13px">${esc(it.local)}${up ? ` → <b style="color:var(--warn)">${esc(it.latest)}</b>` : ''}</span><br><span class="status-pill ${up ? 'warn' : 'ok'}">${up ? '可更新' : '已是最新'}</span></div><div style="flex:0 0 auto;display:flex;gap:6px">${up ? `<button class="mini-btn primary" data-gh-update="${i}">一键更新</button>` : ''}<button class="mini-btn" data-gh-open="${i}">打开目录</button><button class="mini-btn" data-gh-del="${i}">移除</button></div></div>`; };
     if (tab === 'manage') {
       right.innerHTML = `<div class="pane-head"><button class="collapse-btn" data-gh-back title="返回">‹</button><span class="title">GitHub 下载管理</span><button class="btn" id="ghCheck">↻ 检测更新</button><button class="btn primary" id="ghUpdateAll">全部一键更新（${updatable.length}）</button></div>
-      <div class="card"><b>手动添加仓库</b><div style="display:flex;gap:6px;margin-top:6px"><input id="ghAddInp" class="long" style="flex:1;min-width:0" placeholder="粘贴仓库地址：https://github.com/owner/repo 或 owner/repo"><button class="btn primary" id="ghClone">克隆仓库</button><button class="btn" id="ghRel">下载最新 Release 安装包</button></div><p class="muted">克隆走 Pioneer 代理通道，默认放 D:\Projects\；Release 只下载与本机系统匹配的安装包，并纳入下方统一管理与更新检测。</p></div>
+      <div class="card"><b>手动添加仓库</b><div style="display:flex;gap:6px;margin-top:6px"><input id="ghAddInp" class="long" style="flex:1;min-width:0" placeholder="粘贴仓库地址：https://github.com/owner/repo 或 owner/repo"><button class="btn primary" id="ghClone">克隆仓库</button><button class="btn" id="ghRel">下载最新 Release 安装包</button></div><p class="muted">克隆是真实 git clone（需本机安装 git），默认放 D:\Projects\；Release 会打开浏览器到最新 Release 的真实下载页。</p></div>
       <div class="card" style="padding:8px 12px">共 ${S.ghItems.length} 项 · 合计占用 ${totalSize} · <b style="color:var(--warn)">${updatable.length} 项可更新</b> · 上次检测：${esc(S.ghLastCheck || '今天 08:15')}</div>
       <div class="card">${S.ghItems.map(rowHtml).join('') || '<p class="muted">还没有从 GitHub 下载的东西，去「开源周榜」克隆一个试试。</p>'}</div>`;
     } else if (tab === 'updates') {
       right.innerHTML = `<div class="pane-head"><button class="collapse-btn" data-gh-back title="返回">‹</button><span class="title">更新检测</span><button class="btn" id="ghCheck">↻ 重新检测</button>${updatable.length ? `<button class="btn primary" id="ghUpdateAll">全部一键更新</button>` : ''}</div>
-      <p class="muted">${updatable.length ? updatable.length + ' 项有新版本' : '全部已是最新版本，没有待更新的项目'} · 上次检测：${esc(S.ghLastCheck || '今天 08:15')} · 更新前自动备份旧版本，可随时回滚</p>
+      <p class="muted">${updatable.length ? updatable.length + ' 项有新版本' : '全部已是最新版本，没有待更新的项目'} · 上次检测：${esc(S.ghLastCheck || '今天 08:15')} · 克隆仓库的一键更新执行真实 git pull；Release 需手动下载安装包</p>
       <div class="card">${updatable.map(it => { const i = S.ghItems.indexOf(it); return `<div class="row" style="align-items:flex-start"><div style="flex:1"><b>${esc(it.name)}</b><div class="muted">${esc(it.repo)}</div><div class="muted">${esc(it.log || '常规版本更新')}</div></div><span style="font-size:13px">${esc(it.local)} → <b style="color:var(--warn)">${esc(it.latest)}</b></span><button class="mini-btn primary" data-gh-update="${i}">一键更新</button></div>`; }).join('') || '<p class="muted">✓ 全部已是最新版本，没有待更新的项目。</p>'}</div>`;
     } else if (tab === 'trending') {
       const langs = ['全部', 'TypeScript', 'Python', 'Rust', 'Go', 'Dart'];
       const q = (S.ui.ghSearch || '').toLowerCase();
       const vis = S.ghTrending.filter(t => (S.ui.ghLangFilter === '全部' || !S.ui.ghLangFilter || t.lang === S.ui.ghLangFilter) && (!q || (t.repo + ' ' + t.desc).toLowerCase().includes(q)));
-      right.innerHTML = `<div class="pane-head"><button class="collapse-btn" data-gh-back title="返回">‹</button><span class="title">GitHub 开源周榜</span></div>
-      <p class="muted">Trending Weekly · 本周 Star 增长最快的开源项目，每周一更新</p>
+      loadGhTrending(false);
+      right.innerHTML = `<div class="pane-head"><button class="collapse-btn" data-gh-back title="返回">‹</button><span class="title">GitHub 开源周榜</span><button class="btn" id="ghTrendRefresh">↻ 刷新榜单</button></div>
+      <p class="muted">GitHub 实时数据 · 近 7 天新建、按 Star 总数排序${S.ghTrendingAt ? ' · 上次拉取：' + esc(new Date(S.ghTrendingAt).toLocaleString()) : ''}（API 不提供“本周新增 Star”，故不显示周增长）</p>
       <input id="ghSearchInp" class="long" placeholder="搜索 GitHub 仓库（名称或描述关键词）…" value="${esc(S.ui.ghSearch || '')}">
       <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">${langs.map(l => `<button class="mini-btn ${(!S.ui.ghLangFilter && l === '全部') || S.ui.ghLangFilter === l ? 'active' : ''}" data-gh-lang="${l}">${l}</button>`).join('')}</div>
-      <div class="card" style="margin-top:8px">${vis.map((t) => { const gi = S.ghTrending.indexOf(t); const fav = S.ghFavorites.some(f => f.repo === t.repo); const owned = S.ghItems.some(it => it.repo === t.repo); return `<div class="row" style="align-items:flex-start"><b style="flex:0 0 20px;color:${gi < 3 ? 'var(--warn)' : 'var(--muted)'}">${gi + 1}</b><div style="flex:1"><b>${esc(t.repo)}</b><div class="muted">${esc(t.desc)}</div><div class="muted">${esc(t.lang)} · ★ ${esc(t.stars)}</div></div><div style="flex:0 0 auto;text-align:right"><span style="font-size:13px;color:var(--ok);font-weight:600">本周 +${t.week.toLocaleString()}</span><br><button class="mini-btn" data-gh-fav="${gi}">${fav ? '★ 已收藏' : '☆ 收藏'}</button>${owned ? '<span class="muted">已在本地</span>' : `<button class="mini-btn" data-gh-clone="${gi}">克隆到本地</button>`}</div></div>`; }).join('') || '<p class="muted">该语言本周暂无上榜项目。</p>'}</div>`;
+      <div class="card" style="margin-top:8px">${vis.map((t) => { const gi = S.ghTrending.indexOf(t); const fav = S.ghFavorites.some(f => f.repo === t.repo); const owned = S.ghItems.some(it => it.repo === t.repo); return `<div class="row" style="align-items:flex-start"><b style="flex:0 0 20px;color:${gi < 3 ? 'var(--warn)' : 'var(--muted)'}">${gi + 1}</b><div style="flex:1"><b>${esc(t.repo)}</b><div class="muted">${esc(t.desc)}</div><div class="muted">${esc(t.lang)} · ★ ${esc(t.stars)}</div></div><div style="flex:0 0 auto;text-align:right"><span style="font-size:13px;color:var(--ok);font-weight:600">★ ${esc(t.stars)}</span>${t.created ? '<br><span class="muted">' + esc(t.created) + ' 新建</span>' : ''}<br><button class="mini-btn" data-gh-fav="${gi}">${fav ? '★ 已收藏' : '☆ 收藏'}</button>${owned ? '<span class="muted">已在本地</span>' : `<button class="mini-btn" data-gh-clone="${gi}">克隆到本地</button>`}</div></div>`; }).join('') || '<p class="muted">该语言本周暂无上榜项目。</p>'}</div>`;
+      right.querySelector('#ghTrendRefresh').addEventListener('click', () => loadGhTrending(true));
       right.querySelector('#ghSearchInp').addEventListener('input', e => { S.ui.ghSearch = e.target.value; persist(); render(); });
       right.querySelectorAll('[data-gh-lang]').forEach(b => b.addEventListener('click', () => { S.ui.ghLangFilter = b.dataset.ghLang; persist(); render(); }));
       right.querySelectorAll('[data-gh-fav]').forEach(b => b.addEventListener('click', () => { const t = S.ghTrending[+b.dataset.ghFav]; const i = S.ghFavorites.findIndex(f => f.repo === t.repo); if (i >= 0) S.ghFavorites.splice(i, 1); else S.ghFavorites.unshift({ repo: t.repo, desc: t.desc, lang: t.lang, stars: t.stars, cat: '待研究' }); persist(); render(); }));
-      right.querySelectorAll('[data-gh-clone]').forEach(b => b.addEventListener('click', () => { const t = S.ghTrending[+b.dataset.ghClone]; S.ghItems.unshift({ name: t.repo.split('/')[1], repo: t.repo, kind: '克隆仓库', local: '—', latest: '—', size: '—', path: 'D:\\Projects\\' + t.repo.split('/')[1], when: '今天下载', log: '' }); persist(); render(); toast('已克隆 ' + t.repo + '（本地记录）', 'success'); }));
+      right.querySelectorAll('[data-gh-clone]').forEach(b => b.addEventListener('click', async () => { const t = S.ghTrending[+b.dataset.ghClone]; toast('正在真实克隆 ' + t.repo + '…（可能需要几十秒）'); const r = await window.toolkit.gitClone(t.repo); if (!r.ok) { toast('克隆失败：' + r.error, 'error'); return; } const latest = await ghLatestFor(t.repo); S.ghItems.unshift({ name: t.repo.split('/')[1], repo: t.repo, kind: '克隆仓库', local: latest.latest || '—', latest: latest.latest || '—', size: (r.sizeMB || 0) + ' MB', path: r.path, when: '今天克隆', log: latest.log || '' }); persist(); render(); toast('已克隆 ' + t.repo + ' 到 ' + r.path, 'success'); }));
     } else if (tab === 'favorites') {
       const cats = ['全部', 'AI 工具', '开发框架', '效率工具', '学习资料', '待研究'];
       const fvis = S.ghFavorites.filter(f => !S.ui.ghFavCatFilter || S.ui.ghFavCatFilter === '全部' || f.cat === S.ui.ghFavCatFilter);
@@ -1866,7 +2024,7 @@ function renderGeneric() {
       <div class="row"><div style="flex:1"><b>自动检测更新</b><div class="muted">按设定频率静默比对本地版本与 GitHub 最新 Release / 提交</div></div><button class="switch ${(S.ghSettings?.autoCheck !== false) ? 'on' : ''}" id="ghAuto"></button></div>
       <div class="row"><div style="flex:1"><b>检测频率</b><div class="muted">当前：${freqs[fi]}</div></div><button class="mini-btn" id="ghFreq">切换频率</button></div>
       <div class="row"><div style="flex:1"><b>更新前自动备份</b><div class="muted">一键更新前把旧版本打包进备份目录，更新出问题可一键回滚</div></div><button class="switch ${(S.ghSettings?.backupBefore !== false) ? 'on' : ''}" id="ghBackup"></button></div>
-      <div class="row"><div style="flex:1"><b>下载走代理</b><div class="muted">GitHub 拉取与 Release 下载经 Pioneer VPN（1080 端口）加速</div></div><button class="switch ${(S.ghSettings?.viaProxy !== false) ? 'on' : ''}" id="ghProxy"></button></div>
+      <div class="row"><div style="flex:1"><b>下载走代理</b><div class="muted">GitHub 请求在 Pioneer 隧道已连接时走本地隧道 127.0.0.1:19351</div></div><button class="switch ${(S.ghSettings?.viaProxy !== false) ? 'on' : ''}" id="ghProxy"></button></div>
       </div>`;
       right.querySelector('#ghAuto').addEventListener('click', () => { S.ghSettings.autoCheck = S.ghSettings.autoCheck === false; persist(); render(); });
       right.querySelector('#ghFreq').addEventListener('click', () => { S.ghSettings.freqIdx = (fi + 1) % freqs.length; persist(); render(); });
@@ -1874,13 +2032,43 @@ function renderGeneric() {
       right.querySelector('#ghProxy').addEventListener('click', () => { S.ghSettings.viaProxy = S.ghSettings.viaProxy === false; persist(); render(); });
     }
     right.querySelectorAll('[data-gh-back]').forEach(b => b.addEventListener('click', () => { S.ui.ghTab = 'manage'; persist(); render(); }));
-    const chk = right.querySelector('#ghCheck'); if (chk) chk.addEventListener('click', async () => { S.ghLastCheck = '今天 ' + new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }); toast('已重新检测（本地记录）', 'success'); persist(); render(); });
-    const updAll = right.querySelector('#ghUpdateAll'); if (updAll) updAll.addEventListener('click', () => { updatable.forEach(it => { it.local = it.latest; }); persist(); render(); toast('已全部更新到最新版本（本地记录）', 'success'); });
-    right.querySelectorAll('[data-gh-update]').forEach(b => b.addEventListener('click', () => { const it = S.ghItems[+b.dataset.ghUpdate]; it.local = it.latest; persist(); render(); toast(it.name + ' 已更新到 ' + it.latest + '（本地记录）', 'success'); }));
+    const chk = right.querySelector('#ghCheck'); if (chk) chk.addEventListener('click', async () => {
+      toast('正在向 GitHub 逐个核对最新版本…');
+      let okN = 0, failN = 0;
+      for (const it of S.ghItems) {
+        if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(it.repo || '')) { it.checkError = '仓库地址格式不对，跳过'; failN++; continue; }
+        const r = await ghLatestFor(it.repo);
+        if (r.latest) { it.latest = r.latest; it.log = r.log || it.log; it.checkError = ''; okN++; }
+        else { it.checkError = r.error || '未查到最新版本'; failN++; }
+      }
+      S.ghLastCheck = '今天 ' + new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+      persist(); render();
+      toast(failN ? '检测完成：' + okN + ' 项已更新，' + failN + ' 项查不到最新版本' : '检测完成：' + okN + ' 项已核对', failN ? 'warning' : 'success');
+    });
+    const updAll = right.querySelector('#ghUpdateAll'); if (updAll) updAll.addEventListener('click', async () => {
+      for (const it of updatable) {
+        if (it.kind === '克隆仓库' && it.path) { const r = await window.toolkit.gitPull(it.path); if (r.ok) { it.local = it.latest; toast(it.name + ' 已 git pull 更新', 'success'); } else toast(it.name + ' 更新失败：' + r.error, 'error'); }
+        else if (it.repo) { const r = await ghLatestFor(it.repo); if (r.relUrl) await window.toolkit.openExternal(r.relUrl); toast(it.name + '：已在浏览器打开最新 Release，请手动下载安装包'); }
+      }
+      persist(); render();
+    });
+    right.querySelectorAll('[data-gh-update]').forEach(b => b.addEventListener('click', async () => {
+      const it = S.ghItems[+b.dataset.ghUpdate];
+      if (it.kind === '克隆仓库' && it.path) {
+        toast('正在 git pull 更新 ' + it.name + '…');
+        const r = await window.toolkit.gitPull(it.path);
+        if (!r.ok) { toast(it.name + ' 更新失败：' + r.error, 'error'); return; }
+        it.local = it.latest; persist(); render(); toast(it.name + ' 已更新到 ' + it.latest, 'success');
+      } else if (it.repo) {
+        const r = await ghLatestFor(it.repo);
+        if (r.relUrl) await window.toolkit.openExternal(r.relUrl);
+        toast(it.name + '：已在浏览器打开最新 Release，请手动下载安装包');
+      } else toast('该项目没有仓库地址，无法更新', 'warning');
+    }));
     right.querySelectorAll('[data-gh-open]').forEach(b => b.addEventListener('click', () => { const it = S.ghItems[+b.dataset.ghOpen]; window.toolkit.openPath(it.path); }));
     right.querySelectorAll('[data-gh-del]').forEach(b => b.addEventListener('click', () => { const it = S.ghItems[+b.dataset.ghDel]; if (!confirm('移除 ' + it.name + '？（只从本机管理列表移除，不删除本地文件）')) return; S.ghItems.splice(+b.dataset.ghDel, 1); persist(); render(); }));
-    const ghClone = right.querySelector('#ghClone'); if (ghClone) ghClone.addEventListener('click', () => { const v = right.querySelector('#ghAddInp').value.trim(); if (!v) { toast('请先粘贴仓库地址', 'warning'); return; } const slug = v.replace(/^https?:\/\/github\.com\//, '').replace(/\/$/, ''); S.ghItems.unshift({ name: slug.split('/')[1] || slug, repo: slug, kind: '克隆仓库', local: '—', latest: '—', size: '—', path: 'D:\\Projects\\' + (slug.split('/')[1] || slug), when: '今天克隆', log: '' }); persist(); render(); toast('已添加仓库 ' + slug + '（本地记录）', 'success'); });
-    const ghRel = right.querySelector('#ghRel'); if (ghRel) ghRel.addEventListener('click', () => { const v = right.querySelector('#ghAddInp').value.trim(); if (!v) { toast('请先粘贴仓库地址', 'warning'); return; } const slug = v.replace(/^https?:\/\/github\.com\//, '').replace(/\/$/, ''); S.ghItems.unshift({ name: slug.split('/')[1] || slug, repo: slug, kind: 'Release 安装包', local: '—', latest: '—', size: '—', path: 'D:\\Downloads\\' + (slug.split('/')[1] || slug), when: '今天下载', log: '' }); persist(); render(); toast('已下载 ' + slug + ' 的最新 Release 安装包（本地记录）', 'success'); });
+    const ghClone = right.querySelector('#ghClone'); if (ghClone) ghClone.addEventListener('click', async () => { const v = right.querySelector('#ghAddInp').value.trim(); if (!v) { toast('请先粘贴仓库地址', 'warning'); return; } const slug = v.replace(/^https?:\/\/github\.com\//, '').replace(/\/$/, '').replace(/\.git$/, ''); if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(slug)) { toast('仓库地址格式不对，应为 owner/repo', 'warning'); return; } toast('正在真实克隆 ' + slug + '…（可能需要几十秒）'); const r = await window.toolkit.gitClone(slug); if (!r.ok) { toast('克隆失败：' + r.error, 'error'); return; } const latest = await ghLatestFor(slug); S.ghItems.unshift({ name: slug.split('/')[1] || slug, repo: slug, kind: '克隆仓库', local: latest.latest || '—', latest: latest.latest || '—', size: (r.sizeMB || 0) + ' MB', path: r.path, when: '今天克隆', log: latest.log || '' }); persist(); render(); toast('已克隆 ' + slug + ' 到 ' + r.path, 'success'); });
+    const ghRel = right.querySelector('#ghRel'); if (ghRel) ghRel.addEventListener('click', async () => { const v = right.querySelector('#ghAddInp').value.trim(); if (!v) { toast('请先粘贴仓库地址', 'warning'); return; } const slug = v.replace(/^https?:\/\/github\.com\//, '').replace(/\/$/, '').replace(/\.git$/, ''); if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(slug)) { toast('仓库地址格式不对，应为 owner/repo', 'warning'); return; } const r = await ghLatestFor(slug); if (!r.latest) { toast('该仓库没有 Release：' + (r.error || '未查到'), 'error'); return; } const exe = (r.assets || []).find(a => /\.exe$/i.test(a.name || '')) || (r.assets || [])[0]; const url = (exe && (exe.browser_download_url || exe.url)) || r.relUrl; if (url) await window.toolkit.openExternal(url); S.ghItems.unshift({ name: slug.split('/')[1] || slug, repo: slug, kind: 'Release 安装包', local: r.latest, latest: r.latest, size: exe ? ((exe.size / 1048576).toFixed(1) + ' MB') : '—', path: '浏览器下载', when: '今天下载', log: r.log || '' }); persist(); render(); toast('已在浏览器打开 ' + slug + ' ' + r.latest + ' 的下载页（请在浏览器里完成下载）', 'success'); });
 
   } else if (nav === 'studio') {
     // Prototype: left rail is plain rows (selected = blue-tint + chevron);
@@ -1951,7 +2139,7 @@ function renderGeneric() {
     const snTabs = [['overview', '概览仪表盘', '工作区'], ['http', 'HTTP 分析', '工作区'], ['packets', '数据包捕获', '工作区'], ['resources', '网页资源', '工作区'], ['bt', 'BT 下载', '工作区'], ['syslog', '系统日志', '工作区'], ['settings', '设置', '系统']];
     const rows = [
       ...S.callLog.slice(0, 30).map(c => { const a = agentById(c.agentId); const ep = (a?.endpoint || '').replace(/^https?:\/\//, ''); return { id: 'call-' + c.traceId, method: 'POST', status: c.status || (c.ok ? 200 : 500), host: ep, path: '/chat/completions', size: ((c.inTok + c.outTok) * 4 / 1024).toFixed(1) + ' KB', ms: c.totalMs ?? 0, ttft: c.ttftMs ?? 0, real: true }; }),
-      ...(S.sniffSeed || []),
+      ...(S.sniffSeed || []).map(r => ({ ...r, example: true })),
     ];
     const isImg = (r) => /\.(jpg|jpeg|png|gif|webp|svg|ico)(\?|$)/i.test(r.path || '');
     const vis = rows.filter(r => (!snQ || (r.host + r.path + ' ' + r.status).toLowerCase().includes(snQ)) && (snType === '全部' || (snType === '图片' ? isImg(r) : !isImg(r))) && (snStatus === '全部' || (snStatus === '成功' ? r.status < 400 : r.status >= 400)));
@@ -1977,21 +2165,22 @@ function renderGeneric() {
       <div style="display:flex;gap:6px"><input id="snQ" class="long" placeholder="搜索域名、路径或状态码…" value="${esc(S.ui.sniffQ || '')}"><button class="btn ${S.sniffBreakpoint ? 'primary' : ''}" id="snBreak">断点拦截</button><button class="btn" id="snCraft">构造请求</button><button class="btn" id="snPause">${S.sniffPaused ? '继续' : '暂停'}</button></div>
       <div id="snCraftBox"></div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px"><span class="muted">类型</span>${['全部', '接口', '图片'].map(t => `<button class="mini-btn npill ${snType === t ? 'active' : ''}" data-sn-type="${t}">${t}</button>`).join('')}<span class="muted" style="margin-left:8px">状态</span>${['全部', '成功', '错误'].map(t => `<button class="mini-btn npill ${snStatus === t ? 'active' : ''}" data-sn-status="${t}">${t}</button>`).join('')}</div>
-      <div class="card" style="margin-top:8px">${vis.map(r => `<div class="row" data-sn-row="${r.id}" style="cursor:pointer;${selRow && r.id === selRow.id ? 'background:#0f3d2e' : ''}"><b style="color:${r.method === 'POST' ? '#f87171' : '#60a5fa'};flex:0 0 44px">${r.method}</b><span class="status-pill ${r.status < 400 ? 'ok' : 'err'}">${r.status}</span><span style="flex:1">${esc(r.host + r.path)}</span><span class="muted">${esc(r.size)}</span><span class="muted" style="flex:0 0 64px;text-align:right">${r.ms} ms</span></div>`).join('') || '<p class="muted">没有匹配的请求。</p>'}</div>
+      <p class="muted">只列出本应用真实发出的 API 调用（带“真实”标记）；标“示例”的行是原型留下的示例记录，不是真实流量。本应用不抓取其他程序的网络流量，也不做原始数据包捕获。</p>
+      <div class="card" style="margin-top:8px">${vis.map(r => `<div class="row" data-sn-row="${r.id}" style="cursor:pointer;${selRow && r.id === selRow.id ? 'background:#0f3d2e' : ''}"><b style="color:${r.method === 'POST' ? '#f87171' : '#60a5fa'};flex:0 0 44px">${r.method}</b><span class="status-pill ${r.status < 400 ? 'ok' : 'err'}">${r.status}</span><span style="flex:1">${esc(r.host + r.path)}</span>${r.example ? '<span class="status-pill warn">示例</span>' : '<span class="status-pill ok">真实</span>'}<span class="muted">${esc(r.size)}</span><span class="muted" style="flex:0 0 64px;text-align:right">${r.ms} ms</span></div>`).join('') || '<p class="muted">没有匹配的请求。</p>'}</div>
       ${selRow ? `<div class="card"><div class="row" style="border-top:0"><b style="flex:1">${selRow.method} ${esc(selRow.host + selRow.path)}</b><button class="mini-btn" id="snCurl">复制 cURL</button><button class="btn primary" id="snReplay">↻ 重放请求</button></div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0"><button class="mini-btn" id="snToWatch">转为定时监控任务</button><button class="mini-btn" id="snToAgent">发送给智能体分析</button><button class="mini-btn" id="snToCrawler">生成爬虫代码</button><button class="mini-btn" id="snHar">导出 HAR</button></div>
       <div class="seg-tabs"><button class="tab active">请求头</button><button class="tab" data-sn-hdr="resp">响应头</button><button class="tab" data-sn-hdr="body">响应正文</button></div>
       <pre id="snHdrBox">${esc(selRow.method + ' ' + selRow.path + ' HTTP/1.1\nhost: ' + selRow.host + '\nauthorization: Bearer ••••••••')}</pre>
-      <div><b>耗时瀑布流 · 总计 ${selRow.ms} ms</b>${[['DNS 解析', timing.dns], ['TCP 连接', timing.tcp], ['TLS 握手', timing.tls], ['等待响应(TTFB)', timing.ttft], ['内容下载', timing.dl]].map(([n, v]) => `<div class="row"><span style="flex:0 0 110px">${n}</span><div class="bar" style="flex:1"><i style="width:${selRow.ms ? Math.max(2, Math.round(v / selRow.ms * 100)) : 0}%;background:#34d399"></i></div><span class="muted" style="flex:0 0 56px;text-align:right">${v} ms</span></div>`).join('')}</div></div>` : ''}`;
+      <div><b>耗时瀑布流 · 总计 ${selRow.ms} ms（仅总耗时真实，各段为按总耗时估算的分解）</b>${[['DNS 解析', timing.dns], ['TCP 连接', timing.tcp], ['TLS 握手', timing.tls], ['等待响应(TTFB)', timing.ttft], ['内容下载', timing.dl]].map(([n, v]) => `<div class="row"><span style="flex:0 0 110px">${n}</span><div class="bar" style="flex:1"><i style="width:${selRow.ms ? Math.max(2, Math.round(v / selRow.ms * 100)) : 0}%;background:#34d399"></i></div><span class="muted" style="flex:0 0 56px;text-align:right">${v} ms</span></div>`).join('')}</div></div>` : ''}`;
       right.querySelector('#snQ').addEventListener('input', e => { S.ui.sniffQ = e.target.value; persist(); render(); });
       right.querySelectorAll('[data-sn-type]').forEach(b => b.addEventListener('click', () => { S.ui.sniffType = b.dataset.snType; persist(); render(); }));
       right.querySelectorAll('[data-sn-status]').forEach(b => b.addEventListener('click', () => { S.ui.sniffStatus = b.dataset.snStatus; persist(); render(); }));
-      right.querySelector('#snBreak').addEventListener('click', () => { S.sniffBreakpoint = !S.sniffBreakpoint; persist(); render(); toast(S.sniffBreakpoint ? '断点拦截已开启：新请求会先暂停等待放行' : '断点拦截已关闭', 'success'); });
+      right.querySelector('#snBreak').addEventListener('click', () => { S.sniffBreakpoint = !S.sniffBreakpoint; persist(); render(); toast(S.sniffBreakpoint ? '断点标记已开启：本应用不拦截真实网络流量，请求不会真的暂停，只是在列表里做标记' : '断点标记已关闭', 'success'); });
       right.querySelector('#snPause').addEventListener('click', () => { S.sniffPaused = !S.sniffPaused; persist(); render(); });
       right.querySelector('#snCraft').addEventListener('click', () => { const box = right.querySelector('#snCraftBox'); box.innerHTML = `<div class="card"><b>构造请求</b><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px"><select id="snMethod2"><option>GET</option><option>POST</option></select><input id="snUrl2" class="long" placeholder="https://…"><button class="btn" id="snSend2">发送请求</button></div><div id="snOut2" class="muted"></div></div>`; box.querySelector('#snSend2').addEventListener('click', async () => { const url = box.querySelector('#snUrl2').value.trim(); if (!url) return; const out = box.querySelector('#snOut2'); out.textContent = '发送中…'; const r = await window.toolkit.httpGet(url); out.textContent = r.ok ? 'HTTP 200 · ' + (r.text || '').length + ' 字节' : '失败：' + (r.error || ('HTTP ' + r.status)); }); });
       right.querySelectorAll('[data-sn-row]').forEach(r => r.addEventListener('click', () => { S.ui.sniffSelected = r.dataset.snRow; persist(); render(); }));
       const curlBtn = right.querySelector('#snCurl'); if (curlBtn && selRow) curlBtn.addEventListener('click', async () => { const cmd = `curl -X ${selRow.method} 'https://${selRow.host}${selRow.path}' -H 'authorization: Bearer <TOKEN>'`; try { await navigator.clipboard.writeText(cmd); toast('已复制 cURL', 'success'); } catch { toast(cmd, 'success'); } });
-      const replay = right.querySelector('#snReplay'); if (replay && selRow) replay.addEventListener('click', async () => { if (selRow.method !== 'GET') { toast('POST 重放需要请求体：请在构造请求里填写后发送', 'warning'); return; } const r = await window.toolkit.httpGet('https://' + selRow.host + selRow.path); toast(r.ok ? '重放成功：HTTP 200 · ' + (r.text || '').length + ' 字节' : '重放失败：' + (r.error || ('HTTP ' + r.status)), r.ok ? 'success' : 'error'); });
+      const replay = right.querySelector('#snReplay'); if (replay && selRow) replay.addEventListener('click', async () => { if (selRow.example) { toast('这是示例记录，没有真实请求可重放：请在“构造请求”里填真实地址发送', 'warning'); return; } if (selRow.method !== 'GET') { toast('POST 重放需要请求体：请在构造请求里填写后发送', 'warning'); return; } const r = await window.toolkit.httpGet('https://' + selRow.host + selRow.path); toast(r.ok ? '重放成功：HTTP 200 · ' + (r.text || '').length + ' 字节' : '重放失败：' + (r.error || ('HTTP ' + r.status)), r.ok ? 'success' : 'error'); });
       const toWatch = right.querySelector('#snToWatch'); if (toWatch && selRow) toWatch.addEventListener('click', () => { S.watches.push({ id: uid('w'), name: '监控·' + selRow.host, type: '网页内容', target: 'https://' + selRow.host + selRow.path, freq: '每小时', status: '待检查', last: '', note: '', enabled: true, hitsToday: 0 }); persist(); toast('已转为定时监控任务', 'success'); });
       const toAgent = right.querySelector('#snToAgent'); if (toAgent && selRow) toAgent.addEventListener('click', () => { const r = currentRoom() || S.rooms[0]; if (!r) { toast('没有可用的会话', 'warning'); return; } S.ui.pendingInsert = `请分析这个请求：${selRow.method} https://${selRow.host}${selRow.path}，状态 ${selRow.status}，耗时 ${selRow.ms}ms。`; openRoom(r.id); });
       const toCrawler = right.querySelector('#snToCrawler'); if (toCrawler && selRow) toCrawler.addEventListener('click', async () => { const code = `import requests\n\nresp = requests.${selRow.method.toLowerCase()}('https://${selRow.host}${selRow.path}', headers={'authorization': 'Bearer <TOKEN>'})\nprint(resp.status_code)\nprint(resp.text[:2000])\n`; await window.toolkit.exportJson('crawler.py', code); });

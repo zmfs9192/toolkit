@@ -69,7 +69,7 @@ npm ci
 npm run build:win
 ```
 
-构建产物在 `dist/`：`toolkit Setup 0.4.1.exe`（NSIS 安装包）。
+构建产物在 `dist/`：`toolkit Setup 0.4.2.exe`（NSIS 安装包）。
 开发运行：`npm start`。
 
 ## 在 Windows 上安装
