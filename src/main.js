@@ -88,6 +88,7 @@ ipcMain.handle('toolkit:remote-revoke-client', (_e, id) => remoteOrErr() ? remot
 ipcMain.handle('toolkit:remote-approve-session', (_e, id, minutes) => remoteOrErr() ? remote.approveSession(id, minutes) : { ok: false, error: '远程接管服务不可用' });
 ipcMain.handle('toolkit:remote-reject-session', (_e, id) => remoteOrErr() ? remote.rejectSession(id) : { ok: false, error: '远程接管服务不可用' });
 ipcMain.handle('toolkit:remote-disconnect-session', (_e, id) => remoteOrErr() ? remote.disconnectSession(id) : { ok: false, error: '远程接管服务不可用' });
+ipcMain.handle('toolkit:remote-extend-session', (_e, id, minutes) => remoteOrErr() ? remote.extendSession(id, minutes) : { ok: false, error: '远程接管服务不可用' });
 ipcMain.handle('toolkit:remote-kill-all', () => remoteOrErr() ? remote.killAllSessions('用户一键断开全部会话') : { ok: false, error: '远程接管服务不可用' });
 ipcMain.handle('toolkit:remote-screenshot', async () => remoteOrErr() ? remote.screenshot() : { ok: false, error: '远程接管服务不可用' });
 

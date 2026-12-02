@@ -26,6 +26,7 @@ contextBridge.exposeInMainWorld('toolkit', {
   remoteApproveSession: (id, minutes) => ipcRenderer.invoke('toolkit:remote-approve-session', id, minutes),
   remoteRejectSession: (id) => ipcRenderer.invoke('toolkit:remote-reject-session', id),
   remoteDisconnectSession: (id) => ipcRenderer.invoke('toolkit:remote-disconnect-session', id),
+  remoteExtendSession: (id, minutes) => ipcRenderer.invoke('toolkit:remote-extend-session', id, minutes),
   remoteKillAll: () => ipcRenderer.invoke('toolkit:remote-kill-all'),
   remoteScreenshot: () => ipcRenderer.invoke('toolkit:remote-screenshot'),
   onRemoteEvent: (fn) => ipcRenderer.on('toolkit:remote-event', (_e, p) => fn(p)),

@@ -176,7 +176,7 @@ function seedState() {
       { v: '0.1.0', t: '2026-12-02', text: 'Electron 桌面版首版：工作台 UI、真实 API 调用、成本账本。' },
       { v: '0.2.0', t: '2026-12-02', text: '按原型文字总结还原：12 种接入表单、群聊调度、熔断半开探测、监控、控制器、迭代、全局指令与记忆库。' },
       { v: '0.3.0', t: '2026-12-02', text: '按原型源码逐屏还原：窗口/侧栏/种子数据/各页结构与 CSS token 与原型一致。' },
-      { v: '0.4.0', t: '2026-12-02', text: '控制器新增远程接管：本机接管服务（多 AI 令牌 + 逐次批准 + 审计），默认关闭。' },
+      { v: '0.4.0', t: '2026-12-02', text: '控制器新增远程接管：本机接管服务（多 AI 令牌 + 逐次批准 + 审计），默认关闭；会话时长可选 15 分钟到 24 小时或直到手动断开（高风险，需二次确认），进行中可延长，到期前 5 分钟提示。' },
     ],
     promptTemplates: [{ id: 'pt1', name: '周报模板', content: '请按“本周完成 / 下周计划 / 风险”三段生成周报。' }],
     imageRecords: [], videoRecords: [],
@@ -2126,6 +2126,17 @@ window.addEventListener('resize', () => alignControlGroups());
 // 令牌明文只存在 remoteOnceToken（内存变量），不进 S、不持久化、不导出。
 function remoteScopeName(c) { return c.scope === 'desktop' ? '整台电脑' : '仅工作台'; }
 function remoteClientStatus(c) { if (c.revoked) return '已撤销'; if (c.expiresAt && Date.now() > c.expiresAt) return '已过期'; return '可用'; }
+const REMOTE_DURATIONS = [[15, '15 分钟'], [30, '30 分钟'], [60, '1 小时'], [120, '2 小时'], [240, '4 小时'], [480, '8 小时'], [1440, '24 小时'], [0, '直到手动断开（高风险）']];
+function remoteDurationLabel(mins) { const f = REMOTE_DURATIONS.find(d => d[0] === +mins); return f ? f[1] : (+mins === 0 ? '直到手动断开（高风险）' : mins + ' 分钟'); }
+function remoteRemainingText(s) {
+  if (s.noExpiry || !s.expiresAt) return '直到手动断开（无自动到期）';
+  const ms = s.expiresAt - Date.now();
+  if (ms <= 0) return '已到期';
+  const m = Math.ceil(ms / 60000);
+  if (m < 60) return '剩余 ' + m + ' 分钟';
+  const h = Math.floor(m / 60);
+  return '剩余 ' + h + ' 小时' + (m % 60 ? (m % 60) + ' 分钟' : '');
+}
 let remoteRefreshing = false;
 async function refreshRemoteStatus() {
   if (!window.toolkit || !window.toolkit.remoteStatus || remoteRefreshing) return;
@@ -2149,13 +2160,13 @@ function renderRemotePage() {
     <div class="row"><span>接管服务</span><button class="switch ${R.enabled ? 'on' : ''}" id="rmMaster" role="switch"></button><b>${R.enabled ? '已开启' : '已关闭（默认）'}</b></div>
     <div class="row"><span>监听地址</span><b>127.0.0.1:${R.port}</b><span class="muted">仅本机</span></div>
     <div class="row"><span>端口</span><input class="num" type="number" id="rmPort" value="${R.port}" min="1024" max="65535"><span class="muted">改端口后需重开总开关</span></div>
-    <div class="row"><span>单次会话时长</span><select id="rmMins">${[15, 30, 60, 120].map(m => `<option value="${m}" ${R.sessionMinutes === m ? 'selected' : ''}>${m} 分钟</option>`).join('')}</select></div>
+    <div class="row"><span>单次会话时长</span><select id="rmMins">${REMOTE_DURATIONS.map(([v, label]) => `<option value="${v}" ${+R.sessionMinutes === v ? 'selected' : ''}>${label}</option>`).join('')}</select></div>
     <div class="row"><span class="desc-name" data-desc="勾选后服务同时监听 0.0.0.0，你的 Tailscale 内网设备可用尾网地址访问同一端口；仍需令牌 + 逐次批准，不会暴露到公网。">允许 Tailscale 内网访问</span><input type="checkbox" id="rmTail" ${R.allowTailnet ? 'checked' : ''}></div>
     <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px"><button class="btn danger" id="rmKillAll">立即断开全部会话</button><button class="btn" id="rmShot">刷新屏幕预览</button></div>
-    <p class="muted">接管一次会话要过两道关：AI 须持有效令牌，且你要在下方“待批准”里点批准；会话到期自动断开。紧急急停也会断开全部接管会话。</p></div>
+    <p class="muted">接管一次会话要过两道关：AI 须持有效令牌，且你要在下方“待批准”里点批准；会话到期自动断开。默认 30 分钟，任务长可以批准时选 4 / 8 / 24 小时，或选“直到手动断开”（不会自动到期，风险更高，选它要再确认一次）；进行中的会话也可以随时延长。到期前 5 分钟页面会提示，不会悄悄断掉长任务。紧急急停也会断开全部接管会话。</p></div>
   <div class="card"><b>当前屏幕预览（本机截图，不经过网络）</b><div id="rmShotBox"><p class="muted">点“刷新屏幕预览”查看。</p></div></div>
-  ${R.pending.length ? `<div class="card" style="border-color:var(--warn)"><b>待批准的接管请求（${R.pending.length}）</b>${R.pending.map(p => `<div class="row"><div style="flex:1"><b>${esc(p.name)}</b><div class="muted">${esc(p.tool || '连接')} · ${esc(new Date(p.requestedAt).toLocaleString())}</div></div><button class="btn primary" data-rm-approve="${p.id}">批准本次会话</button><button class="btn" data-rm-reject="${p.id}">拒绝</button></div>`).join('')}</div>` : ''}
-  <div class="card"><b>进行中的会话（${R.sessions.length}）</b>${R.sessions.map(s => `<div class="row"><div style="flex:1"><b>${esc(s.name)}</b><div class="muted">${remoteScopeName(s)}${s.readOnly ? ' · 只读' : ''} · 到期 ${esc(new Date(s.expiresAt).toLocaleTimeString())} · 最近动作 ${esc(s.lastTool || '—')}</div></div><button class="mini-btn" data-rm-disc="${s.id}">断开</button></div>`).join('') || '<p class="muted">当前没有进行中的接管会话。</p>'}</div>
+  ${R.pending.length ? `<div class="card" style="border-color:var(--warn)"><b>待批准的接管请求（${R.pending.length}）</b>${R.pending.map(p => `<div class="row"><div style="flex:1"><b>${esc(p.name)}</b><div class="muted">${esc(p.tool || '连接')} · ${esc(new Date(p.requestedAt).toLocaleString())}</div></div><select class="rm-approve-mins" data-pend="${p.id}" title="本次会话时长">${REMOTE_DURATIONS.map(([v, label]) => `<option value="${v}" ${+R.sessionMinutes === v ? 'selected' : ''}>${label}</option>`).join('')}</select><button class="btn primary" data-rm-approve="${p.id}">批准本次会话</button><button class="btn" data-rm-reject="${p.id}">拒绝</button></div>`).join('')}</div>` : ''}
+  <div class="card"><b>进行中的会话（${R.sessions.length}）</b>${R.sessions.map(s => `<div class="row"><div style="flex:1"><b>${esc(s.name)}</b><div class="muted">${remoteScopeName(s)}${s.readOnly ? ' · 只读' : ''} · ${s.noExpiry || !s.expiresAt ? '直到手动断开（无自动到期）' : '到期 ' + esc(new Date(s.expiresAt).toLocaleTimeString()) + ' · ' + remoteRemainingText(s)} · 最近动作 ${esc(s.lastTool || '—')}</div>${s.expiringSoon ? `<div style="color:var(--warn);font-weight:600">⚠ 即将到期（${remoteRemainingText(s)}），可点下方“延长”续上，别让长任务中途断掉</div>` : ''}${s.noExpiry || !s.expiresAt ? '' : `<div style="display:flex;gap:6px;align-items:center;margin-top:6px;flex-wrap:wrap"><span class="muted">延长：</span><select class="rm-ext-mins" data-sid="${s.id}"><option value="30">+30 分钟</option><option value="60">+1 小时</option><option value="240">+4 小时</option><option value="0">改为直到手动断开（高风险）</option></select><button class="mini-btn" data-rm-extend="${s.id}">延长</button></div>`}</div><button class="mini-btn" data-rm-disc="${s.id}">断开</button></div>`).join('') || '<p class="muted">当前没有进行中的接管会话。</p>'}</div>
   <div class="card"><b>新增 AI 接入</b>
     <label>AI 名称</label><input id="rmName" class="long" placeholder="例如：Muse / 豆包 / ChatGPT">
     <label>范围</label><select id="rmScope"><option value="toolkit">仅工作台（只能操作 toolkit 窗口、读写应用数据目录）</option><option value="desktop">整台电脑（鼠标键盘、命令、打开应用、读写用户主目录）</option></select>
@@ -2177,14 +2188,18 @@ function bindRemotePage(el) {
   if (master) master.addEventListener('click', async () => {
     const next = !R.enabled;
     if (next && !confirm('开启远程接管？开启后持有令牌的 AI 在你批准会话后可以操作这台电脑。关闭总开关会立即断开全部会话。')) return;
-    const r = await window.toolkit.remoteSetConfig({ enabled: next, port: +el.querySelector('#rmPort').value || R.port, allowTailnet: el.querySelector('#rmTail').checked, sessionMinutes: +el.querySelector('#rmMins').value || 30 });
+    const r = await window.toolkit.remoteSetConfig({ enabled: next, port: +el.querySelector('#rmPort').value || R.port, allowTailnet: el.querySelector('#rmTail').checked, sessionMinutes: +el.querySelector('#rmMins').value });
     if (r && r.ok === false) { toast('开启失败：' + (r.error || ''), 'error'); return; }
     R.enabled = next; if (r && r.port) R.port = r.port;
     logEvent(next ? '远程接管已开启' : '远程接管已关闭，全部会话已断开');
-    persist(); render(); toast(next ? '远程接管已开启（默认会话 ' + R.sessionMinutes + ' 分钟）' : '远程接管已关闭', next ? 'success' : undefined);
+    persist(); render(); toast(next ? '远程接管已开启（默认会话 ' + remoteDurationLabel(R.sessionMinutes) + '）' : '远程接管已关闭', next ? 'success' : undefined);
   });
   el.querySelector('#rmPort')?.addEventListener('change', e => { R.port = +e.target.value || 18721; persist(); });
-  el.querySelector('#rmMins')?.addEventListener('change', e => { R.sessionMinutes = +e.target.value || 30; persist(); });
+  el.querySelector('#rmMins')?.addEventListener('change', e => {
+    const v = +e.target.value;
+    if (v === 0 && !confirm('把默认会话时长设为“直到手动断开”？此后批准的会话不会自动到期，AI 可以一直操作这台电脑，直到你手动断开、关总开关或撤销该 AI。确定要这样设吗？')) { e.target.value = String(R.sessionMinutes); return; }
+    R.sessionMinutes = v; persist(); toast(v === 0 ? '默认会话时长已设为直到手动断开（高风险）' : '默认会话时长已设为 ' + remoteDurationLabel(v));
+  });
   el.querySelector('#rmTail')?.addEventListener('change', e => { R.allowTailnet = e.target.checked; persist(); toast(e.target.checked ? '已允许 Tailscale 内网访问（仍需令牌 + 逐次批准）' : '已关闭 Tailscale 内网访问'); });
   el.querySelector('#rmKillAll')?.addEventListener('click', async () => { await window.toolkit.remoteKillAll(); toast('已断开全部接管会话', 'success'); refreshRemoteStatus(); });
   el.querySelector('#rmShot')?.addEventListener('click', async () => {
@@ -2193,7 +2208,22 @@ function bindRemotePage(el) {
     const r = await window.toolkit.remoteScreenshot();
     box.innerHTML = r.ok ? `<img src="${r.image}" style="max-width:100%;border:1px solid var(--line);border-radius:8px" alt="当前屏幕截图">` : `<p class="muted">截图失败：${esc(r.error || '')}</p>`;
   });
-  el.querySelectorAll('[data-rm-approve]').forEach(b => b.addEventListener('click', async () => { const r = await window.toolkit.remoteApproveSession(b.dataset.rmApprove, R.sessionMinutes); if (r && r.ok) { toast('已批准本次接管会话（' + R.sessionMinutes + ' 分钟）', 'success'); } else toast('批准失败：' + ((r && r.error) || ''), 'error'); refreshRemoteStatus(); }));
+  el.querySelectorAll('[data-rm-approve]').forEach(b => b.addEventListener('click', async () => {
+    const sel = el.querySelector(`.rm-approve-mins[data-pend="${b.dataset.rmApprove}"]`);
+    const mins = sel ? +sel.value : R.sessionMinutes;
+    if (mins === 0 && !confirm('批准为“直到手动断开”？该会话不会自动到期，AI 可以一直操作这台电脑，直到你手动断开、关总开关或撤销该 AI。确定要批准吗？')) return;
+    const r = await window.toolkit.remoteApproveSession(b.dataset.rmApprove, mins);
+    if (r && r.ok) { toast('已批准本次接管会话（' + remoteDurationLabel(mins) + '）', 'success'); } else toast('批准失败：' + ((r && r.error) || ''), 'error');
+    refreshRemoteStatus();
+  }));
+  el.querySelectorAll('[data-rm-extend]').forEach(b => b.addEventListener('click', async () => {
+    const sel = el.querySelector(`.rm-ext-mins[data-sid="${b.dataset.rmExtend}"]`);
+    const mins = sel ? +sel.value : 30;
+    if (mins === 0 && !confirm('将会话改为“直到手动断开”？改完后它不会自动到期，AI 可以一直操作这台电脑，直到你手动断开、关总开关或撤销该 AI。确定吗？')) return;
+    const r = await window.toolkit.remoteExtendSession(b.dataset.rmExtend, mins);
+    if (r && r.ok) { toast(mins === 0 ? '会话已改为直到手动断开' : '会话已延长 ' + remoteDurationLabel(mins), 'success'); } else toast('延长失败：' + ((r && r.error) || ''), 'error');
+    refreshRemoteStatus();
+  }));
   el.querySelectorAll('[data-rm-reject]').forEach(b => b.addEventListener('click', async () => { await window.toolkit.remoteRejectSession(b.dataset.rmReject); refreshRemoteStatus(); }));
   el.querySelectorAll('[data-rm-disc]').forEach(b => b.addEventListener('click', async () => { await window.toolkit.remoteDisconnectSession(b.dataset.rmDisc); refreshRemoteStatus(); }));
   el.querySelector('#rmAdd')?.addEventListener('click', async () => {

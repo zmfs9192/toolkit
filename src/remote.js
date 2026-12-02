@@ -46,6 +46,23 @@ const TOOLS = [
   { name: 'app_open', desc: '打开一个已授权的应用（路径须在该 AI 的允许列表内）', scope: 'control' },
 ];
 
+// Session durations (minutes). 0 = 直到手动断开：no auto-expiry, ends only
+// when the user disconnects it / kills all sessions / turns the master
+// switch off / revokes the AI. Default stays 30 min for safety.
+const SESSION_DURATIONS = [15, 30, 60, 120, 240, 480, 1440, 0];
+function formatDuration(mins) {
+  if (mins === 0) return '直到手动断开';
+  if (mins < 60) return mins + ' 分钟';
+  const h = mins / 60;
+  return (h % 1 === 0 ? h : mins / 60) + ' 小时';
+}
+function parseDuration(v, fallback) {
+  if (v === 0 || v === '0') return 0;
+  const n = Math.floor(+v);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.max(5, Math.min(1440, n));
+}
+
 function createRemote(userDataDir, onEvent) {
   const clientsFile = path.join(userDataDir, 'remote-clients.json');
   const configFile = path.join(userDataDir, 'remote-config.json');
@@ -74,7 +91,11 @@ function createRemote(userDataDir, onEvent) {
     saveAudit(); emit({ type: 'audit', entry: e });
   }
   const publicClient = (c) => ({ id: c.id, name: c.name, scope: c.scope, readOnly: !!c.readOnly, allowedApps: c.allowedApps || '', expiresAt: c.expiresAt || 0, createdAt: c.createdAt, lastUsedAt: c.lastUsedAt || 0, revoked: !!c.revoked });
-  const publicSession = (s) => ({ id: s.id, clientId: s.clientId, name: s.name, scope: s.scope, readOnly: !!s.readOnly, createdAt: s.createdAt, expiresAt: s.expiresAt, lastTool: s.lastTool || '', lastActionAt: s.lastActionAt || 0 });
+  const publicSession = (s) => {
+    const noExpiry = !s.expiresAt;
+    const remainingMs = noExpiry ? Infinity : Math.max(0, s.expiresAt - Date.now());
+    return { id: s.id, clientId: s.clientId, name: s.name, scope: s.scope, readOnly: !!s.readOnly, createdAt: s.createdAt, expiresAt: s.expiresAt, durationMinutes: s.durationMinutes || 0, noExpiry, durationLabel: formatDuration(s.durationMinutes || 0), remainingMs: noExpiry ? -1 : remainingMs, expiringSoon: !noExpiry && remainingMs > 0 && remainingMs <= 5 * 60000, lastTool: s.lastTool || '', lastActionAt: s.lastActionAt || 0 };
+  };
   const publicPending = (p) => ({ id: p.id, clientId: p.clientId, name: p.name, tool: p.tool || '', detail: p.detail || '', requestedAt: p.requestedAt });
 
   function killAllSessions(reason) {
@@ -84,6 +105,22 @@ function createRemote(userDataDir, onEvent) {
     emit({ type: 'sessions', sessions: [], pending: [] });
     return n;
   }
+
+  // Expired sessions are swept (not just lazily ignored): the audit log
+  // records the expiry, so a long task ending is never silent.
+  function sweepExpired() {
+    let changed = false;
+    for (const [sid, s] of sessions) {
+      if (s.expiresAt && Date.now() >= s.expiresAt) {
+        sessions.delete(sid); changed = true;
+        logAudit(s.name, 'session_expired', '会话到期自动断开（原定时长 ' + formatDuration(s.durationMinutes || 0) + '）', true);
+      }
+    }
+    if (changed) emit({ type: 'sessions', sessions: [...sessions.values()].map(publicSession), pending: [...pending.values()].map(publicPending) });
+    return changed;
+  }
+  const sweepTimer = setInterval(sweepExpired, 15000);
+  if (sweepTimer.unref) sweepTimer.unref();
 
   // ---------- input drivers (real, no faked success) ----------
   function psEscape(s) { return String(s || '').replace(/'/g, "''"); }
@@ -251,7 +288,8 @@ function createRemote(userDataDir, onEvent) {
     return { client: c };
   }
   function activeSession(client) {
-    for (const s of sessions.values()) if (s.clientId === client.id && Date.now() < s.expiresAt) return s;
+    sweepExpired();
+    for (const s of sessions.values()) if (s.clientId === client.id && (!s.expiresAt || Date.now() < s.expiresAt)) return s;
     return null;
   }
   function requestApproval(client, tool, detail) {
@@ -332,7 +370,7 @@ function createRemote(userDataDir, onEvent) {
   }
   async function setConfig(next) {
     const wasOn = config.enabled;
-    config = { enabled: !!next.enabled, port: Math.max(1024, Math.min(65535, +next.port || DEFAULT_PORT)), allowTailnet: !!next.allowTailnet, sessionMinutes: Math.max(5, Math.min(480, +next.sessionMinutes || 30)) };
+    config = { enabled: !!next.enabled, port: Math.max(1024, Math.min(65535, +next.port || DEFAULT_PORT)), allowTailnet: !!next.allowTailnet, sessionMinutes: parseDuration(next.sessionMinutes, 30) };
     saveConfig();
     if (config.enabled) {
       if (!wasOn || !server) return start();
@@ -345,7 +383,7 @@ function createRemote(userDataDir, onEvent) {
 
   return {
     getConfig: () => ({ ...config }),
-    status: () => ({ enabled: config.enabled, port: actualPort, configuredPort: config.port, allowTailnet: config.allowTailnet, sessionMinutes: config.sessionMinutes, listening: !!server, clients: clients.map(publicClient), sessions: [...sessions.values()].map(publicSession), pending: [...pending.values()].map(publicPending), audit: audit.slice(0, 100), tools: TOOLS }),
+    status: () => { sweepExpired(); return { enabled: config.enabled, port: actualPort, configuredPort: config.port, allowTailnet: config.allowTailnet, sessionMinutes: config.sessionMinutes, listening: !!server, clients: clients.map(publicClient), sessions: [...sessions.values()].map(publicSession), pending: [...pending.values()].map(publicPending), audit: audit.slice(0, 100), tools: TOOLS }; },
     start, stop, setConfig, killAllSessions: (r) => ({ ok: true, sessionsKilled: killAllSessions(r || '已断开全部会话') }),
     createClient: ({ name, scope, readOnly, allowedApps, expiresAt }) => {
       const token = genToken();
@@ -368,10 +406,27 @@ function createRemote(userDataDir, onEvent) {
       const c = clients.find(x => x.id === p.clientId);
       if (!c || c.revoked) { pending.delete(pendingId); return { ok: false, error: '该 AI 已被撤销' }; }
       pending.delete(pendingId);
-      const mins = Math.max(5, Math.min(480, +minutes || config.sessionMinutes || 30));
-      const s = { id: 'sess_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), clientId: c.id, name: c.name, scope: c.scope, readOnly: !!c.readOnly, createdAt: Date.now(), expiresAt: Date.now() + mins * 60000, lastTool: '', lastActionAt: Date.now() };
+      const mins = (minutes === undefined || minutes === null || minutes === '') ? config.sessionMinutes : parseDuration(minutes, config.sessionMinutes);
+      const s = { id: 'sess_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), clientId: c.id, name: c.name, scope: c.scope, readOnly: !!c.readOnly, createdAt: Date.now(), expiresAt: mins === 0 ? 0 : Date.now() + mins * 60000, durationMinutes: mins, lastTool: '', lastActionAt: Date.now() };
       sessions.set(s.id, s);
-      logAudit(c.name, 'session_approved', '用户批准接管会话，有效 ' + mins + ' 分钟', true);
+      logAudit(c.name, 'session_approved', '用户批准接管会话，时长 ' + formatDuration(mins) + (mins === 0 ? '（无自动到期，需手动断开）' : ''), true);
+      emit({ type: 'sessions', sessions: [...sessions.values()].map(publicSession), pending: [...pending.values()].map(publicPending) });
+      return { ok: true, session: publicSession(s) };
+    },
+    extendSession: (id, minutes) => {
+      const s = sessions.get(id); if (!s) return { ok: false, error: '找不到该会话' };
+      const mins = parseDuration(minutes, 0);
+      if (mins === 0) {
+        if (!s.expiresAt) return { ok: true, session: publicSession(s), note: '该会话本来就直到手动断开' };
+        s.expiresAt = 0; s.durationMinutes = 0;
+        logAudit(s.name, 'session_extended', '用户将会话改为直到手动断开（无自动到期）', true);
+      } else {
+        const base = (s.expiresAt && s.expiresAt > Date.now()) ? s.expiresAt : Date.now();
+        const wasNoExpiry = !s.expiresAt;
+        s.expiresAt = base + mins * 60000;
+        s.durationMinutes = Math.round((s.expiresAt - s.createdAt) / 60000);
+        logAudit(s.name, 'session_extended', '用户延长会话 ' + formatDuration(mins) + '，新的到期时间 ' + new Date(s.expiresAt).toLocaleString() + (wasNoExpiry ? '（原为直到手动断开）' : ''), true);
+      }
       emit({ type: 'sessions', sessions: [...sessions.values()].map(publicSession), pending: [...pending.values()].map(publicPending) });
       return { ok: true, session: publicSession(s) };
     },
@@ -382,10 +437,10 @@ function createRemote(userDataDir, onEvent) {
       emit({ type: 'sessions', sessions: [...sessions.values()].map(publicSession), pending: [...pending.values()].map(publicPending) });
       return { ok: true };
     },
-    disconnectSession: (id) => {
+    disconnectSession: (id, reason) => {
       const s = sessions.get(id); if (!s) return { ok: false, error: '找不到该会话' };
       sessions.delete(id);
-      logAudit(s.name, 'session_disconnected', '用户断开接管会话', true);
+      logAudit(s.name, 'session_disconnected', '用户断开接管会话' + (reason ? '（' + reason + '）' : '') + '，原定时长 ' + formatDuration(s.durationMinutes || 0), true);
       emit({ type: 'sessions', sessions: [...sessions.values()].map(publicSession), pending: [...pending.values()].map(publicPending) });
       return { ok: true };
     },
@@ -400,4 +455,4 @@ function createRemote(userDataDir, onEvent) {
     auditLog: () => audit.slice(0, 100),
   };
 }
-module.exports = { createRemote, DEFAULT_PORT, TOOLS };
+module.exports = { createRemote, DEFAULT_PORT, TOOLS, SESSION_DURATIONS, formatDuration, parseDuration };
