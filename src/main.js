@@ -7,7 +7,7 @@ const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
-const APP_BUILD = 'toolkit-0.1.0';
+const APP_BUILD = 'toolkit-0.2.0';
 const STATE_FILE = 'toolkit-state.json';
 
 function userDataDir() { return app.getPath('userData'); }
@@ -82,16 +82,20 @@ ipcMain.handle('toolkit:import-json', async () => {
   return { ok: true, content: fs.readFileSync(r.filePaths[0], 'utf8') };
 });
 ipcMain.handle('toolkit:open-external', (_e, url) => { shell.openExternal(url); return { ok: true }; });
+ipcMain.handle('toolkit:win-min', () => { win?.minimize(); return { ok: true }; });
+ipcMain.handle('toolkit:win-max', () => { if (!win) return { ok: false }; if (win.isMaximized()) win.unmaximize(); else win.maximize(); return { ok: true }; });
+ipcMain.handle('toolkit:win-close', () => { win?.close(); return { ok: true }; });
 
 // ---- Real upstream request path (Node fetch, no CORS, no faked results) ----
 // POST {endpoint}/chat/completions (OpenAI-compatible) with streaming read so
 // TTFT (first byte) is a real measurement. Returns ok:false with the real
 // HTTP status / network error — never a simulated reply. Callers must check
 // for a missing apiKey first and surface that instead of calling this.
-async function doLlmCall({ endpoint, model, apiKey, messages, temperature, timeoutMs }) {
+async function doLlmCall({ endpoint, model, apiKey, messages, temperature, timeoutMs, callId }) {
   const base = String(endpoint || '').replace(/\/+$/, '');
   const started = Date.now();
   const ctrl = new AbortController();
+  if (callId) liveCalls.set(callId, ctrl);
   const timer = setTimeout(() => ctrl.abort(), Math.max(1000, timeoutMs || 120000));
   try {
     const res = await fetch(base + '/chat/completions', {
@@ -121,9 +125,44 @@ async function doLlmCall({ endpoint, model, apiKey, messages, temperature, timeo
     return { ok: true, status: 200, text: out, ttftMs, totalMs: Date.now() - started };
   } catch (e) {
     return { ok: false, status: 0, error: String(e && e.name === 'AbortError' ? '请求超时' : (e && e.message ? e.message : e)), totalMs: Date.now() - started };
-  } finally { clearTimeout(timer); }
+  } finally { clearTimeout(timer); if (callId) liveCalls.delete(callId); }
 }
 ipcMain.handle('toolkit:llm-call', async (_e, args) => doLlmCall(args || {}));
+
+// ---- Abortable LLM calls: renderer can cancel a generation in flight ----
+const liveCalls = new Map();
+ipcMain.handle('toolkit:llm-cancel', (_e, callId) => { const c = liveCalls.get(callId); if (c) { try { c.abort(); } catch {} liveCalls.delete(callId); return { ok: true }; } return { ok: false }; });
+
+// ---- Generic real HTTP for GitHub / IP check / monitor watches / sniff ----
+// No faked results: returns the real status / body / error.
+async function httpFetch(url, { method, headers, body, timeoutMs } = {}) {
+  const started = Date.now();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), Math.max(1000, timeoutMs || 15000));
+  try {
+    const res = await fetch(url, { method: method || 'GET', signal: ctrl.signal, headers: { 'User-Agent': 'toolkit/0.2.0', ...(headers || {}) }, body });
+    const text = await res.text().catch(() => '');
+    return { ok: res.ok, status: res.status, text: text.slice(0, 200000), latencyMs: Date.now() - started };
+  } catch (e) { return { ok: false, status: 0, error: String(e && e.name === 'AbortError' ? '请求超时' : (e && e.message ? e.message : e)), latencyMs: Date.now() - started }; }
+  finally { clearTimeout(timer); }
+}
+ipcMain.handle('toolkit:http-get', (_e, url) => httpFetch(url));
+ipcMain.handle('toolkit:http-request', (_e, args) => httpFetch(args.url, { method: args.method, headers: args.headers }));
+ipcMain.handle('toolkit:github-fetch', (_e, path) => httpFetch('https://api.github.com' + path, { headers: { Accept: 'application/vnd.github+json' } }));
+
+// ---- Terminal: allow-list only. Anything else is refused, never executed. ----
+const SAFE_CMDS = ['echo', 'date', 'whoami', 'ls', 'pwd', 'node', 'npm'];
+const { execFile } = require('child_process');
+ipcMain.handle('toolkit:exec-safe', (_e, cmd, opts) => new Promise((resolve) => {
+  const parts = String(cmd || '').trim().split(/\s+/);
+  const base = parts[0];
+  if (!SAFE_CMDS.includes(base) && !(opts && opts.forceOnce)) return resolve({ ok: false, error: '命令不在安全白名单内：' + base + '（仅允许 ' + SAFE_CMDS.join(' / ') + '；危险命令需单独确认且仅本次放行）', needConfirm: true });
+  if (!SAFE_CMDS.includes(base) && opts && opts.forceOnce) return resolve({ ok: false, error: '仅本次放行仅适用于已确认的命令，本次仍拒绝执行 ' + base });
+  execFile(base, parts.slice(1), { timeout: 8000, windowsHide: true }, (err, stdout, stderr) => {
+    if (err) return resolve({ ok: false, error: String(err.message || err) });
+    resolve({ ok: true, output: (stdout || stderr || '').slice(0, 4000) || '（无输出）' });
+  });
+}));
 
 // Lightweight credential / connectivity probe: GET {endpoint}/models with the
 // key. 200 = credential accepted, 401/403 = credential rejected, anything
