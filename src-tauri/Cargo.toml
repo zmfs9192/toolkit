@@ -1,6 +1,6 @@
 [package]
 name = "toolkit"
-version = "0.5.0"
+version = "0.5.1"
 description = "智能体群聊工作台 — Windows 桌面版 (Tauri)"
 authors = ["zmfs9192"]
 license = "MIT"

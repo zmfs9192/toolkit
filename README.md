@@ -76,7 +76,7 @@ npx --yes @tauri-apps/cli@2 build
 构建产物：`src-tauri/target/release/bundle/nsis/` 下是 NSIS 安装包；
 便携版就是 Rust release 产物本身（Tauri 2 没有独立的 portable 打包
 目标）：`src-tauri/target/release/toolkit.exe`，发布时改名为
-`toolkit_0.5.0_x64_portable.exe`（单文件，免安装，直接运行；
+`toolkit_0.5.1_x64_portable.exe`（单文件，免安装，直接运行；
 Windows 10/11 自带 WebView2 运行时，无需另装）。开发运行：`npm start`（`tauri dev`）。
 Rust 单元测试：`npm run test:rust`。
 应用图标是构建时生成的（`scripts/generate-icons.py`，需 Pillow），
@@ -96,8 +96,8 @@ Rust 单元测试：`npm run test:rust`。
 ## 发布新版本（维护者）
 
 ```powershell
-git tag v0.5.0
-git push origin v0.5.0
+git tag v0.5.1
+git push origin v0.5.1
 ```
 
 GitHub Actions（`.github/workflows/build-windows.yml`）会在 Windows runner

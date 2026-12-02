@@ -3,8 +3,8 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Command;
 
-pub const VERSION: &str = "0.5.0";
-pub const APP_BUILD: &str = "toolkit-0.5.0";
+pub const VERSION: &str = "0.5.1";
+pub const APP_BUILD: &str = "toolkit-0.5.1";
 pub const STATE_FILE: &str = "toolkit-state.json";
 #[allow(dead_code)]
 pub const REMOTE_PORT: u16 = 18721;

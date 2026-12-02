@@ -13,6 +13,12 @@ function mustReplace(p, s, from, to) {
   if (!s.includes(from)) throw new Error(p + ': 未找到需要替换的文本：' + from);
   return s.split(from).join(to);
 }
+// 旧 Electron 文件（Tauri 分支里已不再使用）可能滞后于当前版本：
+// 找不到旧版本号时只警告并跳过，不让整次 bump 中途失败。
+function replaceIfPresent(p, s, from, to) {
+  if (!s.includes(from)) { console.log('skip', p + ': 未找到 ' + from + '（旧文件滞后，跳过）'); return s; }
+  return s.split(from).join(to);
+}
 
 const pkg = JSON.parse(read('package.json'));
 const oldV = pkg.version;
@@ -48,15 +54,15 @@ util = mustReplace('src-tauri/src/util.rs', util, 'pub const VERSION: &str = "' 
 util = mustReplace('src-tauri/src/util.rs', util, 'pub const APP_BUILD: &str = "toolkit-' + oldV + '";', 'pub const APP_BUILD: &str = "toolkit-' + newV + '";');
 write('src-tauri/src/util.rs', util);
 
-// src/main.js：构建标记与 User-Agent
+// src/main.js：构建标记与 User-Agent（旧 Electron 文件，滞后时跳过）
 let main = read('src/main.js');
-main = mustReplace('src/main.js', main, "const APP_BUILD = 'toolkit-" + oldV + "'", "const APP_BUILD = 'toolkit-" + newV + "'");
-main = mustReplace('src/main.js', main, "'User-Agent': 'toolkit/" + oldV + "'", "'User-Agent': 'toolkit/" + newV + "'");
+main = replaceIfPresent('src/main.js', main, "const APP_BUILD = 'toolkit-" + oldV + "'", "const APP_BUILD = 'toolkit-" + newV + "'");
+main = replaceIfPresent('src/main.js', main, "'User-Agent': 'toolkit/" + oldV + "'", "'User-Agent': 'toolkit/" + newV + "'");
 write('src/main.js', main);
 
-// src/remote.js：接管服务状态里报的版本
+// src/remote.js：接管服务状态里报的版本（旧 Electron 文件，滞后时跳过）
 let remote = read('src/remote.js');
-remote = mustReplace('src/remote.js', remote, "version: '" + oldV + "'", "version: '" + newV + "'");
+remote = replaceIfPresent('src/remote.js', remote, "version: '" + oldV + "'", "version: '" + newV + "'");
 write('src/remote.js', remote);
 
 // src/renderer/app.js：应用内版本号 + 变更记录

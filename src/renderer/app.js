@@ -180,6 +180,7 @@ function seedState() {
       { v: '0.4.1', t: '2026-12-02', text: '修复远程接管名称框输入不了：控制器页 10 秒刷新不再在输入时整页重渲染，名称/应用框随打随存草稿；应用内更新改为直接读仓库 latest.yml，增量（差分）下载，只拉取变化的块；版本号规则：每次更新 +0.01。' },
       { v: '0.4.2', t: '2026-12-02', text: 'Pioneer VPN 真实化：登录窗口、官方协议登录、服务器列表、Trojan 隧道与出口验证、Windows 系统代理接管；GitHub 周榜/检测/克隆改为真实数据与真实 git 操作；订阅更新、端口探测改为真实请求；嗅探示例记录如实标注' },
       { v: '0.5.0', t: '2026-12-02', text: '内核从 Electron 换成 Tauri（Rust）：界面 1:1 不变，状态文件、远程接管、Pioneer、GitHub、更新等功能全部移植；Windows 改为便携版（单文件 exe，免安装），更新改为下载完整便携版（Tauri 包体小得多，无差分下载）。' },
+      { v: '0.5.1', t: '2026-12-02', text: '修复 Windows 构建测试失败：remote_api_needs_approval_then_allows 按平台断言（Windows 上鼠标驱动真实成功，Linux 上无驱动时报 INPUT_DRIVER_UNAVAILABLE）；其余与 0.5.0 的 Tauri 移植相同。' },
     ],
     promptTemplates: [{ id: 'pt1', name: '周报模板', content: '请按“本周完成 / 下周计划 / 风险”三段生成周报。' }],
     imageRecords: [], videoRecords: [],
@@ -263,7 +264,7 @@ function ensureState(s) {
   return s;
 }
 let S = ensureState(seedState());
-let appInfo = { version: '0.5.0', build: 'toolkit-0.5.0' };
+let appInfo = { version: '0.5.1', build: 'toolkit-0.5.1' };
 let remoteOnceToken = ''; // 创建 AI 接入时只显示一次的令牌明文，不存入 S，不参与持久化/导出。
 // 新增 AI 接入表单的草稿：#rmName / #rmApps 的值只在点“生成令牌”时才读，
 // 中途若有任何原因触发重渲染，草稿能把已输入的字恢复回来，不会丢字。
