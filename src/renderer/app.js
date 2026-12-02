@@ -179,6 +179,7 @@ function seedState() {
       { v: '0.4.0', t: '2026-12-02', text: '控制器新增远程接管：本机接管服务（多 AI 令牌 + 逐次批准 + 审计），默认关闭；会话时长可选 15 分钟到 24 小时或直到手动断开（高风险，需二次确认），进行中可延长，到期前 5 分钟提示。' },
       { v: '0.4.1', t: '2026-12-02', text: '修复远程接管名称框输入不了：控制器页 10 秒刷新不再在输入时整页重渲染，名称/应用框随打随存草稿；应用内更新改为直接读仓库 latest.yml，增量（差分）下载，只拉取变化的块；版本号规则：每次更新 +0.01。' },
       { v: '0.4.2', t: '2026-12-02', text: 'Pioneer VPN 真实化：登录窗口、官方协议登录、服务器列表、Trojan 隧道与出口验证、Windows 系统代理接管；GitHub 周榜/检测/克隆改为真实数据与真实 git 操作；订阅更新、端口探测改为真实请求；嗅探示例记录如实标注' },
+      { v: '0.5.0', t: '2026-12-02', text: '内核从 Electron 换成 Tauri（Rust）：界面 1:1 不变，状态文件、远程接管、Pioneer、GitHub、更新等功能全部移植；Windows 改为便携版（单文件 exe，免安装），更新改为下载完整便携版（Tauri 包体小得多，无差分下载）。' },
     ],
     promptTemplates: [{ id: 'pt1', name: '周报模板', content: '请按“本周完成 / 下周计划 / 风险”三段生成周报。' }],
     imageRecords: [], videoRecords: [],
@@ -262,7 +263,7 @@ function ensureState(s) {
   return s;
 }
 let S = ensureState(seedState());
-let appInfo = { version: '0.4.2', build: 'toolkit-0.4.2' };
+let appInfo = { version: '0.5.0', build: 'toolkit-0.5.0' };
 let remoteOnceToken = ''; // 创建 AI 接入时只显示一次的令牌明文，不存入 S，不参与持久化/导出。
 // 新增 AI 接入表单的草稿：#rmName / #rmApps 的值只在点“生成令牌”时才读，
 // 中途若有任何原因触发重渲染，草稿能把已输入的字恢复回来，不会丢字。
@@ -370,14 +371,14 @@ document.getElementById('closeBtn').addEventListener('click', () => { if (window
 document.querySelectorAll('[data-size]').forEach(b => b.addEventListener('click', () => { S.settings.sizeMode = b.dataset.size; S.ui.sizeMode = b.dataset.size; applySizeMode(); persist();}));
 function applyTheme() { document.documentElement.dataset.theme = S.settings.theme; document.getElementById('themeBtn').textContent = S.settings.theme === 'dark'? '☀': '☾';}
 function applySizeMode() { document.documentElement.dataset.size = S.settings.sizeMode === '紧凑'? 'compact': S.settings.sizeMode === '宽屏'? 'wide': 'standard'; document.querySelectorAll('[data-size]').forEach(b => b.classList.toggle('active', b.dataset.size === S.settings.sizeMode));}
-// ---------- 应用内增量更新 ----------
+// ---------- 应用内更新（Tauri 便携版） ----------
 // 流程：点“检查更新”→ 主进程直接从 github.com/zmfs9192/toolkit 的 Release
-// 拉取 latest.yml（仓库里的真实数据：最新版本号 + 完整包大小），和本机版本
-// 比对；有新版本时 electron-updater 再下载——NSIS 包默认差分下载：先拉取
-// 新旧 .blockmap，只下载变化的块，进度里的 delta 就是本次实际传的字节数，
-// transferred/total 是完整包口径。下载完退出后安装。
-// 注意：本地没有旧安装包缓存时（刚用安装包全新装好），第一次更新只能下载
-// 完整包；经应用内更新下载过的安装包会留在缓存里，从下一次起才是增量。
+// 拉取 latest.yml（有则用它，没有则退回 GitHub API 的 latest release），
+// 和本机版本比对；有新版本时下载完整便携版 exe（Tauri 没有 Electron
+// 那种 .blockmap 差分下载，便携版每次都是完整下载；但 Tauri 包体比
+// Electron 的 87 MB 小得多）。下载完点“退出后安装”即启动新版、退出旧版。
+// 注意：0.4.x 的 Electron 存档构建标记与 0.5.0 不同，首次打开会按旧存档
+// 失效规则整份丢弃、从种子状态开始（导出旧工作区 JSON 可先行备份）。
 let upd = { status: 'idle', latest: '', fullSize: 0, delta: 0, transferred: 0, total: 0, percent: 0, downloaded: false };
 function fmtMB(b) { if (!b) return '—'; return (b / 1048576).toFixed(1) + ' MB'; }
 function setUpdateStatus(t) { upd.statusText = t; const st = document.getElementById('updateStatus') || document.getElementById('updSt2'); if (st) st.textContent = t; const st2 = document.getElementById('updSt3'); if (st2) st2.textContent = t; }
@@ -420,7 +421,7 @@ async function checkUpdates() {
 }
 async function pullUpdate() {
   if (!window.toolkit || !upd.latest || cmpVer(upd.latest, appInfo.version) <= 0) return;
-  upd.status = 'downloading'; setUpdateStatus('正在拉取更新 ' + upd.latest + '（增量下载，只拉取变化的块）…');
+  upd.status = 'downloading'; setUpdateStatus('正在拉取更新 ' + upd.latest + '（便携版为完整下载，Tauri 包体小得多）…');
   const r = await window.toolkit.downloadUpdate();
   if (r && !r.ok) { upd.status = 'idle'; setUpdateStatus('下载失败：' + (r.error || '未知错误')); render(); }
 }
@@ -1460,8 +1461,8 @@ function renderGeneric() {
       <p>当前版本 ${esc(appInfo.version)}（构建 ${esc(appInfo.build)}）</p>
       <p>仓库最新版本：${ui.latest ? esc(ui.latest) + (hasNew ? '（有新版本）' : newerLocal ? '（本地更新，未发布）' : '（已是最新）') : '未检查'}</p>
       <p class="muted">上次检查：${esc(ui.lastCheck || '未检查')}</p>
-      <p class="muted">更新来源：github.com/zmfs9192/toolkit Releases（直接读仓库的 latest.yml 拉取更新信息）。版本号规则：每次更新 +0.01（即补丁位 +1，如 0.4.0 → 0.4.1）。</p>
-      <p class="muted">更新方式：增量更新已开启（差分下载）。应用只拉取变化的块，完整包 ${fmtMB(ui.fullSize || 91816450)}，实际传输以进度为准；刚用安装包全新装好时本地还没有旧安装包缓存，第一次更新会下载完整包，从下一次起才只拉取变化部分。</p>
+      <p class="muted">更新来源：github.com/zmfs9192/toolkit Releases（直接读仓库拉取更新信息）。版本号规则：每次更新 +0.01（即补丁位 +1，如 0.4.0 → 0.4.1）；内核变更时升次版本。</p>
+      <p class="muted">更新方式：便携版完整下载（Tauri 没有差分下载）。完整包 ${fmtMB(ui.fullSize || 0)}，实际传输以进度为准；下载完成后点“退出后安装”即启动新版。</p>
       <div style="height:8px;background:var(--panel2);border-radius:4px;overflow:hidden;margin:6px 0"><div id="updProg" style="height:100%;width:${Math.min(100, upd.percent || 0)}%;background:var(--accent)"></div></div>
       <div class="muted" id="updDelta">${upd.total ? ('已下载 ' + fmtMB(upd.transferred) + ' / 完整包 ' + fmtMB(upd.total)) : ''}</div>
       <p><button class="btn" id="updBtn2">检查更新</button> <button class="btn primary" id="updDlBtn" ${hasNew ? '' : 'disabled'}>拉取更新</button> <button class="btn" id="updInstallBtn" style="display:${upd.downloaded ? '' : 'none'}">退出后安装</button></p>
